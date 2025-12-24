@@ -62,30 +62,108 @@ static bool set_socket_timeout(int fd, int timeoutMs) {
 static HttpRequest parse_request(int client_fd) {
     HttpRequest req;
     std::string buffer;
-    char chunk[4096];
+    char chunk[8192];
     size_t totalRead = 0;
-    bool headersComplete = false;
     size_t contentLength = 0;
     size_t headerEndPos = 0;
     
-    // Read headers
-    while (!headersComplete && totalRead < g_httpConfig.maxRequestSize) {
+    // Set socket receive timeout for reading body
+#ifdef _WIN32
+    DWORD timeout = 5000; // 5 seconds
+    setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, (const char*)&timeout, sizeof(timeout));
+#else
+    struct timeval tv;
+    tv.tv_sec = 5;
+    tv.tv_usec = 0;
+    setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+#endif
+    
+    // Read until we have complete headers AND body
+    int retryCount = 0;
+    const int maxRetries = 50; // 50 * 100ms = 5 seconds max wait
+    
+    while (totalRead < g_httpConfig.maxRequestSize && retryCount < maxRetries) {
 #ifdef _WIN32
         int bytesRead = recv(client_fd, chunk, sizeof(chunk) - 1, 0);
+        if (bytesRead < 0) {
+            int err = WSAGetLastError();
+            if (err == WSAEWOULDBLOCK || err == WSAETIMEDOUT) {
+                // Timeout but we might still need more data
+                if (headerEndPos > 0 && contentLength > 0) {
+                    size_t currentBodySize = buffer.size() - headerEndPos;
+                    if (currentBodySize < contentLength) {
+                        // Need more body data, wait and retry
+                        retryCount++;
+                        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                        continue;
+                    }
+                }
+                // Either no headers yet or no body expected
+                if (buffer.empty()) return req;
+                break;
+            }
+            // Real error
+            LOG_DEBUG("recv error: ", err);
+            if (buffer.empty()) return req;
+            break;
+        }
 #else
         ssize_t bytesRead = recv(client_fd, chunk, sizeof(chunk) - 1, 0);
 #endif
-        if (bytesRead <= 0) break;
+        
+        if (bytesRead == 0) {
+            // Connection closed
+            if (buffer.empty()) return req;
+            break;
+        }
+        
+        if (bytesRead < 0) {
+            // Error on non-Windows
+            if (buffer.empty()) return req;
+            break;
+        }
+        
+        retryCount = 0; // Reset retry count on successful read
         
         chunk[bytesRead] = '\0';
         buffer.append(chunk, bytesRead);
         totalRead += bytesRead;
         
-        // Check for end of headers
-        size_t pos = buffer.find("\r\n\r\n");
-        if (pos != std::string::npos) {
-            headersComplete = true;
-            headerEndPos = pos + 4;
+        // Check for end of headers if we haven't found it yet
+        if (headerEndPos == 0) {
+            size_t pos = buffer.find("\r\n\r\n");
+            if (pos != std::string::npos) {
+                headerEndPos = pos + 4;
+                
+                // Parse Content-Length from headers early
+                std::string headerStr = buffer.substr(0, headerEndPos);
+                size_t clPos = headerStr.find("Content-Length:");
+                if (clPos == std::string::npos) {
+                    clPos = headerStr.find("content-length:");
+                }
+                if (clPos != std::string::npos) {
+                    size_t lineEnd = headerStr.find("\r\n", clPos);
+                    if (lineEnd != std::string::npos) {
+                        std::string clValue = headerStr.substr(clPos + 15, lineEnd - clPos - 15);
+                        // Trim whitespace
+                        size_t start = clValue.find_first_not_of(" \t");
+                        if (start != std::string::npos) {
+                            clValue = clValue.substr(start);
+                        }
+                        try {
+                            contentLength = std::stoul(clValue);
+                        } catch (...) {}
+                    }
+                }
+            }
+        }
+        
+        // If we have headers and full body, we're done
+        if (headerEndPos > 0) {
+            size_t currentBodySize = buffer.size() - headerEndPos;
+            if (currentBodySize >= contentLength) {
+                break;
+            }
         }
     }
     
@@ -156,26 +234,18 @@ static HttpRequest parse_request(int client_fd) {
         }
     }
     
-    // Get body that was already read
-    if (headerEndPos < buffer.size()) {
+    // Get body from buffer (after headers)
+    if (headerEndPos > 0 && headerEndPos < buffer.size()) {
         req.body = buffer.substr(headerEndPos);
+        // Truncate to content length if needed
+        if (contentLength > 0 && req.body.size() > contentLength) {
+            req.body.resize(contentLength);
+        }
     }
     
-    // Read remaining body if needed
-    while (req.body.size() < contentLength && totalRead < g_httpConfig.maxRequestSize) {
-        size_t remaining = contentLength - req.body.size();
-        size_t toRead = std::min(remaining, sizeof(chunk) - 1);
-        
-#ifdef _WIN32
-        int bytesRead = recv(client_fd, chunk, static_cast<int>(toRead), 0);
-#else
-        ssize_t bytesRead = recv(client_fd, chunk, toRead, 0);
-#endif
-        if (bytesRead <= 0) break;
-        
-        req.body.append(chunk, bytesRead);
-        totalRead += bytesRead;
-    }
+    LOG_DEBUG("HTTP Parse: method=", req.method, " path=", req.path, 
+              " contentLength=", contentLength, " bodySize=", req.body.size(),
+              " body=", req.body.substr(0, std::min(req.body.size(), size_t(50))));
     
     return req;
 }
@@ -362,54 +432,65 @@ static HttpResponse handle_api_benchmark(const HttpRequest& req) {
     HttpResponse response;
     
     try {
+        LOG_INFO("Benchmark request received");
         nlohmann::json jsonReq = nlohmann::json::parse(req.body);
         
         std::string operation = jsonReq.value("operation", "set");
         int iterations = jsonReq.value("iterations", 10000);
         int payloadSize = jsonReq.value("payload_size", 10);
         
-        // Limit iterations for safety
-        iterations = std::min(iterations, 1000000);
-        payloadSize = std::min(payloadSize, 10000);
+        // Limit iterations for safety - cap at 100k to prevent crashes
+        iterations = std::min(iterations, 100000);
+        payloadSize = std::min(payloadSize, 1000);
+        
+        LOG_INFO("Running benchmark: ", operation, " x ", iterations, " (payload: ", payloadSize, " bytes)");
         
         std::string payload(payloadSize, 'x');
         auto& store = Store::getInstance();
         
+        // Use heap allocation for latencies to avoid stack issues
+        std::vector<double>* latencies = new std::vector<double>();
+        latencies->reserve(iterations);
+        
         auto start = std::chrono::high_resolution_clock::now();
-        std::vector<double> latencies;
-        latencies.reserve(iterations);
         
         for (int i = 0; i < iterations; ++i) {
             std::string key = "bench:" + std::to_string(i);
             auto opStart = std::chrono::high_resolution_clock::now();
             
-            if (operation == "set") {
-                store.set(key, payload);
-            } else if (operation == "get") {
-                std::string value;
-                store.get(key, value);
-            } else if (operation == "incr") {
-                try { store.incr(key); } catch (...) {}
-            } else if (operation == "lpush") {
-                store.lpush(key, {payload});
+            try {
+                if (operation == "set") {
+                    store.set(key, payload);
+                } else if (operation == "get") {
+                    std::string value;
+                    store.get(key, value);
+                } else if (operation == "incr") {
+                    try { store.incr(key); } catch (...) {}
+                } else if (operation == "lpush") {
+                    store.lpush(key, {payload});
+                }
+            } catch (...) {
+                // Ignore individual operation errors
             }
             
             auto opEnd = std::chrono::high_resolution_clock::now();
-            latencies.push_back(std::chrono::duration<double, std::micro>(opEnd - opStart).count());
+            latencies->push_back(std::chrono::duration<double, std::micro>(opEnd - opStart).count());
         }
         
         auto end = std::chrono::high_resolution_clock::now();
         double totalMs = std::chrono::duration<double, std::milli>(end - start).count();
         
         // Sort latencies for percentiles
-        std::sort(latencies.begin(), latencies.end());
+        std::sort(latencies->begin(), latencies->end());
         
-        double p50 = latencies[iterations * 50 / 100];
-        double p95 = latencies[iterations * 95 / 100];
-        double p99 = latencies[iterations * 99 / 100];
+        double p50 = (*latencies)[iterations * 50 / 100];
+        double p95 = (*latencies)[iterations * 95 / 100];
+        double p99 = (*latencies)[iterations * 99 / 100];
         double avg = 0;
-        for (double l : latencies) avg += l;
+        for (double l : *latencies) avg += l;
         avg /= iterations;
+        
+        delete latencies; // Clean up
         
         nlohmann::json result;
         result["operation"] = operation;
@@ -421,10 +502,15 @@ static HttpResponse handle_api_benchmark(const HttpRequest& req) {
         result["p95_latency_us"] = p95;
         result["p99_latency_us"] = p99;
         
+        LOG_INFO("Benchmark complete: ", result["ops_per_sec"].get<double>(), " ops/sec");
         response.setJson(result.dump());
         
     } catch (const std::exception& e) {
+        LOG_ERROR("Benchmark error: ", e.what());
         response.setError(400, e.what());
+    } catch (...) {
+        LOG_ERROR("Benchmark unknown error");
+        response.setError(500, "Unknown benchmark error");
     }
     
     return response;
