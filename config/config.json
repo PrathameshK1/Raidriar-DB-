@@ -1,0 +1,7 @@
+{
+    "port": 2000,
+    "http_port": 8080,
+    "snapshot_period": 5,
+    "statefile": "state.json"
+}
+

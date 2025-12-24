@@ -1,0 +1,269 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Raidriar - Dashboard</title>
+    <link rel="stylesheet" href="css/styles.css">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Outfit:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+</head>
+<body>
+    <div class="app">
+        <!-- Header -->
+        <header class="header">
+            <div class="logo">
+                <span class="logo-icon">◆</span>
+                <span class="logo-text">Raidriar</span>
+                <span class="version">v1.0.0</span>
+            </div>
+            <div class="header-stats">
+                <div class="stat">
+                    <span class="stat-label">RESP</span>
+                    <span class="stat-value" id="resp-port">:2000</span>
+                </div>
+                <div class="stat">
+                    <span class="stat-label">HTTP</span>
+                    <span class="stat-value" id="http-port">:8080</span>
+                </div>
+                <div class="stat status-indicator" id="connection-status">
+                    <span class="status-dot"></span>
+                    <span class="stat-label">Connecting...</span>
+                </div>
+            </div>
+        </header>
+
+        <!-- Main Content -->
+        <main class="main-content">
+            <!-- Left Panel: Command Console -->
+            <section class="panel console-panel">
+                <div class="panel-header">
+                    <h2>Command Console</h2>
+                    <button class="btn btn-icon" id="clear-console" title="Clear Console">
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                            <path d="M3 6h18M19 6v14a2 2 0 01-2 2H7a2 2 0 01-2-2V6m3 0V4a2 2 0 012-2h4a2 2 0 012 2v2"/>
+                        </svg>
+                    </button>
+                </div>
+                
+                <div class="console-output" id="console-output">
+                    <div class="console-welcome">
+                        <p>Welcome to Raidriar Dashboard</p>
+                        <p class="muted">Type a command below or use the command reference.</p>
+                    </div>
+                </div>
+                
+                <div class="console-input-wrapper">
+                    <span class="console-prompt">raidriar&gt;</span>
+                    <input type="text" id="console-input" class="console-input" 
+                           placeholder="Enter command (e.g., SET key value)" 
+                           autocomplete="off" autofocus>
+                </div>
+                
+                <div class="command-hints" id="command-hints">
+                    <div class="hint-group">
+                        <span class="hint-label">Strings</span>
+                        <button class="hint-btn" data-cmd="SET">SET</button>
+                        <button class="hint-btn" data-cmd="GET">GET</button>
+                        <button class="hint-btn" data-cmd="INCR">INCR</button>
+                        <button class="hint-btn" data-cmd="DECR">DECR</button>
+                    </div>
+                    <div class="hint-group">
+                        <span class="hint-label">Lists</span>
+                        <button class="hint-btn" data-cmd="LPUSH">LPUSH</button>
+                        <button class="hint-btn" data-cmd="RPUSH">RPUSH</button>
+                        <button class="hint-btn" data-cmd="LRANGE">LRANGE</button>
+                    </div>
+                    <div class="hint-group">
+                        <span class="hint-label">General</span>
+                        <button class="hint-btn" data-cmd="EXISTS">EXISTS</button>
+                        <button class="hint-btn" data-cmd="DEL">DEL</button>
+                        <button class="hint-btn" data-cmd="KEYS">KEYS</button>
+                        <button class="hint-btn" data-cmd="SAVE">SAVE</button>
+                    </div>
+                </div>
+            </section>
+
+            <!-- Right Panel: Data Explorer -->
+            <section class="panel explorer-panel">
+                <div class="panel-header">
+                    <h2>Data Explorer</h2>
+                    <button class="btn btn-icon" id="refresh-keys" title="Refresh Keys">
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                            <path d="M23 4v6h-6M1 20v-6h6"/>
+                            <path d="M3.51 9a9 9 0 0114.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0020.49 15"/>
+                        </svg>
+                    </button>
+                </div>
+                
+                <div class="explorer-stats">
+                    <div class="explorer-stat">
+                        <span class="explorer-stat-value" id="string-count">0</span>
+                        <span class="explorer-stat-label">Strings</span>
+                    </div>
+                    <div class="explorer-stat">
+                        <span class="explorer-stat-value" id="list-count">0</span>
+                        <span class="explorer-stat-label">Lists</span>
+                    </div>
+                    <div class="explorer-stat">
+                        <span class="explorer-stat-value" id="total-items">0</span>
+                        <span class="explorer-stat-label">Total Items</span>
+                    </div>
+                </div>
+                
+                <div class="keys-list" id="keys-list">
+                    <div class="empty-state">
+                        <span class="empty-icon">📦</span>
+                        <p>No keys found</p>
+                        <p class="muted">Start by adding some data</p>
+                    </div>
+                </div>
+                
+                <div class="key-detail" id="key-detail" style="display: none;">
+                    <div class="key-detail-header">
+                        <span class="key-detail-name" id="detail-key-name">-</span>
+                        <span class="key-detail-type" id="detail-key-type">string</span>
+                    </div>
+                    <div class="key-detail-value" id="detail-key-value"></div>
+                </div>
+            </section>
+        </main>
+
+        <!-- Bottom Panel: Benchmark Suite -->
+        <section class="panel benchmark-panel">
+            <div class="panel-header">
+                <h2>Benchmark Suite</h2>
+                <div class="benchmark-tabs">
+                    <button class="tab-btn active" data-tab="custom">Custom Benchmark</button>
+                    <button class="tab-btn" data-tab="comparison">Comparison</button>
+                </div>
+            </div>
+            
+            <div class="benchmark-content" id="benchmark-custom">
+                <div class="benchmark-config">
+                    <div class="config-group">
+                        <label>Operation</label>
+                        <select id="bench-operation">
+                            <option value="set">SET</option>
+                            <option value="get">GET</option>
+                            <option value="incr">INCR</option>
+                            <option value="lpush">LPUSH</option>
+                        </select>
+                    </div>
+                    <div class="config-group">
+                        <label>Iterations</label>
+                        <select id="bench-iterations">
+                            <option value="1000">1,000</option>
+                            <option value="10000" selected>10,000</option>
+                            <option value="50000">50,000</option>
+                            <option value="100000">100,000</option>
+                        </select>
+                    </div>
+                    <div class="config-group">
+                        <label>Payload Size</label>
+                        <select id="bench-payload">
+                            <option value="10">10 bytes</option>
+                            <option value="100" selected>100 bytes</option>
+                            <option value="1000">1 KB</option>
+                            <option value="10000">10 KB</option>
+                        </select>
+                    </div>
+                    <button class="btn btn-primary" id="run-benchmark">
+                        <span class="btn-text">Run Benchmark</span>
+                        <span class="btn-spinner" style="display: none;"></span>
+                    </button>
+                </div>
+                
+                <div class="benchmark-results" id="benchmark-results">
+                    <div class="result-card">
+                        <span class="result-value" id="result-ops">-</span>
+                        <span class="result-label">ops/sec</span>
+                    </div>
+                    <div class="result-card">
+                        <span class="result-value" id="result-avg">-</span>
+                        <span class="result-label">avg latency (μs)</span>
+                    </div>
+                    <div class="result-card">
+                        <span class="result-value" id="result-p50">-</span>
+                        <span class="result-label">p50 (μs)</span>
+                    </div>
+                    <div class="result-card">
+                        <span class="result-value" id="result-p95">-</span>
+                        <span class="result-label">p95 (μs)</span>
+                    </div>
+                    <div class="result-card">
+                        <span class="result-value" id="result-p99">-</span>
+                        <span class="result-label">p99 (μs)</span>
+                    </div>
+                </div>
+                
+                <div class="benchmark-chart" id="benchmark-chart">
+                    <canvas id="latency-chart"></canvas>
+                </div>
+            </div>
+            
+            <div class="benchmark-content" id="benchmark-comparison" style="display: none;">
+                <div class="comparison-info">
+                    <p>Compare Raidriar performance with official Redis benchmarks:</p>
+                    <button class="btn btn-primary" id="run-comparison">
+                        <span class="btn-text">Run Comparison Benchmark</span>
+                        <span class="btn-spinner" style="display: none;"></span>
+                    </button>
+                </div>
+                
+                <div class="comparison-table">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>Operation</th>
+                                <th>Raidriar (ops/sec)</th>
+                                <th>Official Redis* (ops/sec)</th>
+                                <th>Ratio</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <tr>
+                                <td>SET</td>
+                                <td class="value" id="cmp-raidriar-set">-</td>
+                                <td class="value">~222,000</td>
+                                <td class="value ratio" id="cmp-ratio-set">-</td>
+                            </tr>
+                            <tr>
+                                <td>GET</td>
+                                <td class="value" id="cmp-raidriar-get">-</td>
+                                <td class="value">~222,000</td>
+                                <td class="value ratio" id="cmp-ratio-get">-</td>
+                            </tr>
+                            <tr>
+                                <td>INCR</td>
+                                <td class="value" id="cmp-raidriar-incr">-</td>
+                                <td class="value">~220,000</td>
+                                <td class="value ratio" id="cmp-ratio-incr">-</td>
+                            </tr>
+                            <tr>
+                                <td>LPUSH</td>
+                                <td class="value" id="cmp-raidriar-lpush">-</td>
+                                <td class="value">~215,000</td>
+                                <td class="value ratio" id="cmp-ratio-lpush">-</td>
+                            </tr>
+                        </tbody>
+                    </table>
+                    <p class="comparison-note">*Official Redis reference values from redis-benchmark on similar hardware. Your results may vary.</p>
+                </div>
+                
+                <div class="code-block" style="margin-top: 16px;">
+                    <span style="color: var(--text-muted); font-size: 12px;">Or run manually in terminal:</span>
+                    <code>redis-benchmark -p 2000 -t set,get -n 100000 -q</code>
+                    <button class="btn btn-copy" id="copy-cmd">Copy</button>
+                </div>
+            </div>
+        </section>
+    </div>
+
+    <script src="js/app.js"></script>
+    <script src="js/commands.js"></script>
+    <script src="js/benchmark.js"></script>
+</body>
+</html>
+
