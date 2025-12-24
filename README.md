@@ -1,15 +1,13 @@
-# Raidriar
-
 <div align="center">
 
-```
-  ██████╗  █████╗ ██╗██████╗ ██████╗ ██╗ █████╗ ██████╗ 
-  ██╔══██╗██╔══██╗██║██╔══██╗██╔══██╗██║██╔══██╗██╔══██╗
-  ██████╔╝███████║██║██║  ██║██████╔╝██║███████║██████╔╝
-  ██╔══██╗██╔══██║██║██║  ██║██╔══██╗██║██╔══██║██╔══██╗
-  ██║  ██║██║  ██║██║██████╔╝██║  ██║██║██║  ██║██║  ██║
-  ╚═╝  ╚═╝╚═╝  ╚═╝╚═╝╚═════╝ ╚═╝  ╚═╝╚═╝╚═╝  ╚═╝╚═╝  ╚═╝
-```
+<pre>
+██████╗  █████╗ ██╗██████╗ ██████╗ ██╗ █████╗ ██████╗ 
+██╔══██╗██╔══██╗██║██╔══██╗██╔══██╗██║██╔══██╗██╔══██╗
+██████╔╝███████║██║██║  ██║██████╔╝██║███████║██████╔╝
+██╔══██╗██╔══██║██║██║  ██║██╔══██╗██║██╔══██║██╔══██╗
+██║  ██║██║  ██║██║██████╔╝██║  ██║██║██║  ██║██║  ██║
+╚═╝  ╚═╝╚═╝  ╚═╝╚═╝╚═════╝ ╚═╝  ╚═╝╚═╝╚═╝  ╚═╝╚═╝  ╚═╝
+</pre>
 
 ### A Redis-compatible in-memory database built from scratch in C++17
 
@@ -42,86 +40,106 @@ Raidriar is a **lightweight, Redis-compatible key-value store** that you can use
 
 ## ⚡ Getting Started
 
-### Prerequisites
+Get Raidriar running in under 2 minutes.
 
-| Requirement | Version |
-|-------------|---------|
-| C++ Compiler | GCC 9+ / Clang 10+ / MSVC 2019+ |
-| CMake | 3.14+ |
-| Windows Only | MinGW-w64 or MSYS2 |
+### Step 1: Prerequisites
 
-### Build & Run
+Make sure you have these installed:
 
-<details>
-<summary><b>Windows (PowerShell)</b></summary>
+| Tool | Required Version | Download |
+|------|------------------|----------|
+| **C++ Compiler** | GCC 9+ / Clang 10+ | [MinGW-w64](https://www.mingw-w64.org/) (Windows) |
+| **CMake** | 3.14 or higher | [cmake.org](https://cmake.org/download/) |
+
+> 💡 **Windows Users:** We recommend using [MSYS2](https://www.msys2.org/) with MinGW-w64 for the best experience.
+
+### Step 2: Clone & Build
+
+**Windows (PowerShell)**
 
 ```powershell
-# Clone the repository
+# 1. Clone the repository
 git clone https://github.com/PrathameshK1/Raidriar.git
 cd Raidriar
 
-# Build
-mkdir build; cd build
-cmake -G "MinGW Makefiles" ..
-mingw32-make -j4
+# 2. Create build directory
+mkdir build
+cd build
 
-# Run
-cd ..
-.\build\bin\raidriar.exe
+# 3. Generate build files
+cmake -G "MinGW Makefiles" ..
+
+# 4. Compile (uses 4 parallel jobs)
+mingw32-make -j4
 ```
 
-</details>
-
-<details>
-<summary><b>Linux / macOS</b></summary>
+**Linux / macOS**
 
 ```bash
-# Clone the repository
+# 1. Clone the repository
 git clone https://github.com/PrathameshK1/Raidriar.git
 cd Raidriar
 
-# Build
+# 2. Create build directory and compile
 mkdir build && cd build
 cmake ..
 make -j$(nproc)
-
-# Run
-./bin/raidriar
 ```
 
-</details>
+### Step 3: Start the Server
 
-### Verify Installation
+```bash
+# From the project root directory
+cd ..
 
-Once running, you'll see:
+# Windows
+.\build\bin\raidriar.exe
+
+# Linux/macOS
+./build/bin/raidriar
+```
+
+You should see this output:
 
 ```
-  ██████╗  █████╗ ██╗██████╗ ██████╗ ██╗ █████╗ ██████╗ 
-  ██╔══██╗██╔══██╗██║██╔══██╗██╔══██╗██║██╔══██╗██╔══██╗
-  ██████╔╝███████║██║██║  ██║██████╔╝██║███████║██████╔╝
-  ██╔══██╗██╔══██║██║██║  ██║██╔══██╗██║██╔══██║██╔══██╗
-  ██║  ██║██║  ██║██║██████╔╝██║  ██║██║██║  ██║██║  ██║
-  ╚═╝  ╚═╝╚═╝  ╚═╝╚═╝╚═════╝ ╚═╝  ╚═╝╚═╝╚═╝  ╚═╝╚═╝  ╚═╝
+██████╗  █████╗ ██╗██████╗ ██████╗ ██╗ █████╗ ██████╗ 
+██╔══██╗██╔══██╗██║██╔══██╗██╔══██╗██║██╔══██╗██╔══██╗
+██████╔╝███████║██║██║  ██║██████╔╝██║███████║██████╔╝
+██╔══██╗██╔══██║██║██║  ██║██╔══██╗██║██╔══██║██╔══██╗
+██║  ██║██║  ██║██║██████╔╝██║  ██║██║██║  ██║██║  ██║
+╚═╝  ╚═╝╚═╝  ╚═╝╚═╝╚═════╝ ╚═╝  ╚═╝╚═╝╚═╝  ╚═╝╚═╝  ╚═╝
+                                                v1.0.0
 
 [INFO] RESP server listening on port: 2000
 [INFO] HTTP API server listening on port: 8080
 [INFO] Raidriar is ready to accept connections.
 ```
 
-**Open the Web Dashboard:** [http://localhost:8080](http://localhost:8080)
+### Step 4: Open the Web Dashboard
 
-Try some commands in the console:
+🎉 **You're ready!** Open your browser and go to:
+
+### **👉 [http://localhost:8080](http://localhost:8080)**
+
+This opens the **Raidriar Dashboard** where you can:
+
+- **Execute commands** in the interactive console
+- **Browse data** stored in the database
+- **Run benchmarks** to test performance
+
+### Try Your First Commands
+
+In the web dashboard console, try:
 
 ```
-raidriar> PING
-PONG
-
-raidriar> SET hello "world"
-OK
-
-raidriar> GET hello
-"world"
+PING                        → PONG
+SET name "Raidriar"         → OK
+GET name                    → "Raidriar"
+INCR counter                → 1
+LPUSH mylist "hello"        → 1
 ```
+
+> 📖 See [docs/SAMPLE_COMMANDS.md](docs/SAMPLE_COMMANDS.md) for a complete list of example commands.
 
 ---
 
