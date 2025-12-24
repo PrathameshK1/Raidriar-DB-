@@ -16,8 +16,8 @@ cmake-build-*/
 *.exe
 *.out
 
-# Data files (optional - uncomment to exclude state)
-# data/state.json
+# Data files (generated at runtime)
+data/state.json
 
 # OS files
 .DS_Store
