@@ -1,70 +1,74 @@
 #pragma once
 
 #include <string>
-#include <functional>
 #include <unordered_map>
+#include <functional>
+#include <atomic>
 
 namespace raidriar {
 
 /**
- * Simple HTTP server for frontend API communication.
+ * HTTP Server for Raidriar Web API
  * Provides REST endpoints to interact with Raidriar.
  */
-class HttpServer {
-public:
-    explicit HttpServer(int port);
-    
-    /**
-     * Start the HTTP server (blocking)
-     */
-    void start();
-    
-    /**
-     * Stop the HTTP server
-     */
-    void stop();
 
-private:
-    int _port;
-    int _server_fd;
-    bool _running;
-    
-    // HTTP request/response handling
-    struct HttpRequest {
-        std::string method;
-        std::string path;
-        std::unordered_map<std::string, std::string> headers;
-        std::string body;
-    };
-    
-    struct HttpResponse {
-        int status_code;
-        std::string status_text;
-        std::string content_type;
-        std::string body;
-        std::unordered_map<std::string, std::string> headers;
-    };
-    
-    HttpRequest parse_request(const std::string& raw);
-    std::string build_response(const HttpResponse& res);
-    HttpResponse route_request(const HttpRequest& req);
-    
-    // API handlers
-    HttpResponse handle_exec(const HttpRequest& req);
-    HttpResponse handle_keys(const HttpRequest& req);
-    HttpResponse handle_stats(const HttpRequest& req);
-    HttpResponse handle_benchmark(const HttpRequest& req);
-    HttpResponse handle_commands(const HttpRequest& req);
-    HttpResponse handle_cors_preflight(const HttpRequest& req);
-    
-    // Utility
-    void add_cors_headers(HttpResponse& res);
+struct HttpRequest {
+    std::string method;
+    std::string path;
+    std::string body;
+    std::unordered_map<std::string, std::string> headers;
+    std::unordered_map<std::string, std::string> queryParams;
 };
 
-/**
- * Start HTTP server in a new thread
- */
-void start_http_server_async(int port);
+struct HttpResponse {
+    int statusCode = 200;
+    std::string statusText = "OK";
+    std::string contentType = "application/json";
+    std::string body;
+    std::unordered_map<std::string, std::string> headers;
+    
+    void setJson(const std::string& json) {
+        contentType = "application/json";
+        body = json;
+    }
+    
+    void setHtml(const std::string& html) {
+        contentType = "text/html; charset=utf-8";
+        body = html;
+    }
+    
+    void setError(int code, const std::string& message) {
+        statusCode = code;
+        statusText = message;
+        body = R"({"error":")" + message + R"("})";
+    }
+    
+    std::string serialize() const;
+};
+
+// HTTP server configuration
+struct HttpServerConfig {
+    size_t maxRequestSize = 1024 * 1024;  // 1MB
+    int readTimeoutMs = 30000;             // 30 seconds
+    int writeTimeoutMs = 30000;            // 30 seconds
+    size_t maxConnections = 100;
+};
+
+// Start HTTP server asynchronously
+void start_http_server_async(int port, const HttpServerConfig& config = HttpServerConfig{});
+
+// Stop HTTP server
+void stop_http_server();
+
+// Check if HTTP server is running
+bool is_http_server_running();
+
+// Get HTTP server statistics
+struct HttpStats {
+    size_t totalRequests;
+    size_t activeConnections;
+    size_t errors;
+};
+HttpStats get_http_stats();
 
 } // namespace raidriar
-

@@ -7,6 +7,7 @@
     #endif
     #include <winsock2.h>
     #include <ws2tcpip.h>
+    #include <io.h>
     #pragma comment(lib, "ws2_32.lib")
     typedef int socklen_t;
     #define CLOSE_SOCKET closesocket
@@ -15,6 +16,8 @@
     #include <arpa/inet.h>
     #include <unistd.h>
     #include <netinet/in.h>
+    #include <fcntl.h>
+    #include <errno.h>
     #define CLOSE_SOCKET close
 #endif
 
@@ -28,6 +31,7 @@
 #include <functional>
 #include <chrono>
 #include <algorithm>
+#include <stdexcept>
 
 namespace raidriar {
 

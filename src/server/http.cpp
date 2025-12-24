@@ -1,595 +1,603 @@
 #include "http.h"
 #include "../utils/common.h"
 #include "../utils/config.h"
+#include "../utils/logger.h"
+#include "../utils/thread_pool.h"
+#include "../utils/signal_handler.h"
 #include "../commands/commands.h"
 #include "../core/store.h"
-#include <nlohmann/json.hpp>
 #include <thread>
 #include <sstream>
+#include <fstream>
+#include <filesystem>
 #include <chrono>
-#include <random>
+#include <atomic>
+#include <nlohmann/json.hpp>
 
 namespace raidriar {
 
-HttpServer::HttpServer(int port) : _port(port), _server_fd(-1), _running(false) {}
+// HTTP server state
+static std::atomic<bool> g_httpRunning{false};
+static std::atomic<size_t> g_httpRequests{0};
+static std::atomic<size_t> g_httpConnections{0};
+static std::atomic<size_t> g_httpErrors{0};
+static int g_httpServerFd = -1;
+static HttpServerConfig g_httpConfig;
 
-void HttpServer::start() {
-#ifdef _WIN32
-    _server_fd = static_cast<int>(socket(AF_INET, SOCK_STREAM, 0));
-#else
-    _server_fd = socket(AF_INET, SOCK_STREAM, 0);
-#endif
-    if (_server_fd < 0) {
-        die("HTTP socket");
+std::string HttpResponse::serialize() const {
+    std::ostringstream oss;
+    oss << "HTTP/1.1 " << statusCode << " " << statusText << "\r\n";
+    oss << "Content-Type: " << contentType << "\r\n";
+    oss << "Content-Length: " << body.size() << "\r\n";
+    oss << "Connection: close\r\n";
+    oss << "Access-Control-Allow-Origin: *\r\n";
+    oss << "Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS\r\n";
+    oss << "Access-Control-Allow-Headers: Content-Type\r\n";
+    
+    for (const auto& [key, value] : headers) {
+        oss << key << ": " << value << "\r\n";
     }
     
-    int reuse = 1;
-#ifdef _WIN32
-    setsockopt(_server_fd, SOL_SOCKET, SO_REUSEADDR, 
-               reinterpret_cast<const char*>(&reuse), sizeof(reuse));
-#else
-    setsockopt(_server_fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
-#endif
-    
-    struct sockaddr_in addr;
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(_port);
-    addr.sin_addr.s_addr = INADDR_ANY;
-    
-    if (bind(_server_fd, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
-        die("HTTP bind");
-    }
-    
-    if (listen(_server_fd, SOMAXCONN) < 0) {
-        die("HTTP listen");
-    }
-    
-    std::cout << "HTTP API server listening on port: " << _port << std::endl;
-    _running = true;
-    
-    while (_running) {
-        struct sockaddr_in client_addr;
-        socklen_t client_len = sizeof(client_addr);
-#ifdef _WIN32
-        int client_fd = static_cast<int>(accept(_server_fd, (struct sockaddr*)&client_addr, &client_len));
-#else
-        int client_fd = accept(_server_fd, (struct sockaddr*)&client_addr, &client_len);
-#endif
-        
-        if (client_fd < 0) continue;
-        
-        // Handle request in a new thread
-        std::thread([this, client_fd]() {
-            std::string raw_request;
-            char buffer[4096];
-            
-            // Read until we have the full headers
-            while (true) {
-#ifdef _WIN32
-                int bytes = recv(client_fd, buffer, sizeof(buffer) - 1, 0);
-#else
-                ssize_t bytes = recv(client_fd, buffer, sizeof(buffer) - 1, 0);
-#endif
-                if (bytes <= 0) break;
-                
-                buffer[bytes] = '\0';
-                raw_request += buffer;
-                
-                // Check if we have the complete headers
-                size_t header_end = raw_request.find("\r\n\r\n");
-                if (header_end != std::string::npos) {
-                    // Parse Content-Length from headers
-                    size_t content_length = 0;
-                    size_t cl_pos = raw_request.find("Content-Length:");
-                    if (cl_pos == std::string::npos) {
-                        cl_pos = raw_request.find("content-length:");
-                    }
-                    if (cl_pos != std::string::npos && cl_pos < header_end) {
-                        size_t value_start = cl_pos + 15; // length of "Content-Length:"
-                        size_t value_end = raw_request.find("\r\n", value_start);
-                        std::string cl_value = raw_request.substr(value_start, value_end - value_start);
-                        // Trim whitespace
-                        while (!cl_value.empty() && cl_value[0] == ' ') cl_value.erase(0, 1);
-                        content_length = std::stoul(cl_value);
-                    }
-                    
-                    // Calculate how much body we have
-                    size_t body_start = header_end + 4;
-                    size_t body_received = raw_request.length() - body_start;
-                    
-                    // Read remaining body if needed
-                    while (body_received < content_length) {
-#ifdef _WIN32
-                        int more_bytes = recv(client_fd, buffer, sizeof(buffer) - 1, 0);
-#else
-                        ssize_t more_bytes = recv(client_fd, buffer, sizeof(buffer) - 1, 0);
-#endif
-                        if (more_bytes <= 0) break;
-                        buffer[more_bytes] = '\0';
-                        raw_request += buffer;
-                        body_received += more_bytes;
-                    }
-                    break;
-                }
-            }
-            
-            if (!raw_request.empty()) {
-                HttpRequest req = parse_request(raw_request);
-                HttpResponse res = route_request(req);
-                std::string response = build_response(res);
-                
-                send(client_fd, response.c_str(), static_cast<int>(response.size()), 0);
-            }
-            
-            CLOSE_SOCKET(client_fd);
-        }).detach();
-    }
+    oss << "\r\n";
+    oss << body;
+    return oss.str();
 }
 
-void HttpServer::stop() {
-    _running = false;
-    if (_server_fd >= 0) {
-        CLOSE_SOCKET(_server_fd);
-    }
+static bool set_socket_timeout(int fd, int timeoutMs) {
+#ifdef _WIN32
+    DWORD timeout = timeoutMs;
+    return setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, 
+                      reinterpret_cast<const char*>(&timeout), sizeof(timeout)) == 0 &&
+           setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, 
+                      reinterpret_cast<const char*>(&timeout), sizeof(timeout)) == 0;
+#else
+    struct timeval tv;
+    tv.tv_sec = timeoutMs / 1000;
+    tv.tv_usec = (timeoutMs % 1000) * 1000;
+    return setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == 0 &&
+           setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) == 0;
+#endif
 }
 
-HttpServer::HttpRequest HttpServer::parse_request(const std::string& raw) {
+static HttpRequest parse_request(int client_fd) {
     HttpRequest req;
+    std::string buffer;
+    char chunk[4096];
+    size_t totalRead = 0;
+    bool headersComplete = false;
+    size_t contentLength = 0;
+    size_t headerEndPos = 0;
     
-    // Find the end of headers (double CRLF)
-    size_t header_end = raw.find("\r\n\r\n");
-    if (header_end == std::string::npos) {
-        header_end = raw.find("\n\n"); // Fallback for non-standard clients
-        if (header_end == std::string::npos) {
-            header_end = raw.length();
+    // Read headers
+    while (!headersComplete && totalRead < g_httpConfig.maxRequestSize) {
+#ifdef _WIN32
+        int bytesRead = recv(client_fd, chunk, sizeof(chunk) - 1, 0);
+#else
+        ssize_t bytesRead = recv(client_fd, chunk, sizeof(chunk) - 1, 0);
+#endif
+        if (bytesRead <= 0) break;
+        
+        chunk[bytesRead] = '\0';
+        buffer.append(chunk, bytesRead);
+        totalRead += bytesRead;
+        
+        // Check for end of headers
+        size_t pos = buffer.find("\r\n\r\n");
+        if (pos != std::string::npos) {
+            headersComplete = true;
+            headerEndPos = pos + 4;
         }
     }
     
-    std::string headers_section = raw.substr(0, header_end);
-    std::istringstream stream(headers_section);
-    std::string line;
+    if (buffer.empty()) {
+        return req;
+    }
     
     // Parse request line
-    if (std::getline(stream, line)) {
-        // Remove trailing \r if present
+    std::istringstream iss(buffer);
+    std::string line;
+    
+    if (std::getline(iss, line)) {
+        // Remove \r if present
         if (!line.empty() && line.back() == '\r') {
             line.pop_back();
         }
-        std::istringstream request_line(line);
-        request_line >> req.method >> req.path;
+        
+        std::istringstream lineStream(line);
+        std::string path, version;
+        lineStream >> req.method >> path >> version;
+        
+        // Parse query parameters
+        size_t queryPos = path.find('?');
+        if (queryPos != std::string::npos) {
+            std::string queryString = path.substr(queryPos + 1);
+            req.path = path.substr(0, queryPos);
+            
+            std::istringstream queryStream(queryString);
+            std::string param;
+            while (std::getline(queryStream, param, '&')) {
+                size_t eqPos = param.find('=');
+                if (eqPos != std::string::npos) {
+                    req.queryParams[param.substr(0, eqPos)] = param.substr(eqPos + 1);
+                }
+            }
+        } else {
+            req.path = path;
+        }
     }
     
     // Parse headers
-    while (std::getline(stream, line)) {
-        // Remove trailing \r if present
+    while (std::getline(iss, line)) {
         if (!line.empty() && line.back() == '\r') {
             line.pop_back();
         }
         if (line.empty()) break;
         
-        size_t colon = line.find(':');
-        if (colon != std::string::npos) {
-            std::string key = line.substr(0, colon);
-            std::string value = line.substr(colon + 1);
-            // Trim leading whitespace from value
-            while (!value.empty() && (value[0] == ' ' || value[0] == '\t')) {
-                value.erase(0, 1);
+        size_t colonPos = line.find(':');
+        if (colonPos != std::string::npos) {
+            std::string key = line.substr(0, colonPos);
+            std::string value = line.substr(colonPos + 1);
+            // Trim leading spaces from value
+            size_t start = value.find_first_not_of(' ');
+            if (start != std::string::npos) {
+                value = value.substr(start);
             }
+            // Convert key to lowercase for case-insensitive lookup
+            std::transform(key.begin(), key.end(), key.begin(), ::tolower);
             req.headers[key] = value;
+            
+            if (key == "content-length") {
+                try {
+                    contentLength = std::stoul(value);
+                } catch (...) {
+                    contentLength = 0;
+                }
+            }
         }
     }
     
-    // Extract body (everything after the header separator)
-    if (header_end < raw.length()) {
-        size_t body_start = header_end + 4; // Skip \r\n\r\n
-        if (raw.substr(header_end, 2) == "\n\n") {
-            body_start = header_end + 2; // Skip \n\n
-        }
-        if (body_start < raw.length()) {
-            req.body = raw.substr(body_start);
-        }
+    // Get body that was already read
+    if (headerEndPos < buffer.size()) {
+        req.body = buffer.substr(headerEndPos);
+    }
+    
+    // Read remaining body if needed
+    while (req.body.size() < contentLength && totalRead < g_httpConfig.maxRequestSize) {
+        size_t remaining = contentLength - req.body.size();
+        size_t toRead = std::min(remaining, sizeof(chunk) - 1);
+        
+#ifdef _WIN32
+        int bytesRead = recv(client_fd, chunk, static_cast<int>(toRead), 0);
+#else
+        ssize_t bytesRead = recv(client_fd, chunk, toRead, 0);
+#endif
+        if (bytesRead <= 0) break;
+        
+        req.body.append(chunk, bytesRead);
+        totalRead += bytesRead;
     }
     
     return req;
 }
 
-std::string HttpServer::build_response(const HttpResponse& res) {
-    std::ostringstream response;
-    response << "HTTP/1.1 " << res.status_code << " " << res.status_text << "\r\n";
-    response << "Content-Type: " << res.content_type << "\r\n";
-    response << "Content-Length: " << res.body.size() << "\r\n";
+static void send_response(int client_fd, const HttpResponse& response) {
+    std::string data = response.serialize();
+    size_t totalSent = 0;
     
-    for (const auto& [key, value] : res.headers) {
-        response << key << ": " << value << "\r\n";
+    while (totalSent < data.size()) {
+        size_t remaining = data.size() - totalSent;
+#ifdef _WIN32
+        int sent = send(client_fd, data.c_str() + totalSent, static_cast<int>(remaining), 0);
+#else
+        ssize_t sent = send(client_fd, data.c_str() + totalSent, remaining, 0);
+#endif
+        if (sent <= 0) break;
+        totalSent += sent;
     }
-    
-    response << "\r\n";
-    response << res.body;
-    
-    return response.str();
 }
 
-void HttpServer::add_cors_headers(HttpResponse& res) {
-    res.headers["Access-Control-Allow-Origin"] = "*";
-    res.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS";
-    res.headers["Access-Control-Allow-Headers"] = "Content-Type";
+static std::string get_mime_type(const std::string& path) {
+    if (path.ends_with(".html")) return "text/html; charset=utf-8";
+    if (path.ends_with(".css")) return "text/css; charset=utf-8";
+    if (path.ends_with(".js")) return "application/javascript; charset=utf-8";
+    if (path.ends_with(".json")) return "application/json";
+    if (path.ends_with(".png")) return "image/png";
+    if (path.ends_with(".jpg") || path.ends_with(".jpeg")) return "image/jpeg";
+    if (path.ends_with(".svg")) return "image/svg+xml";
+    if (path.ends_with(".ico")) return "image/x-icon";
+    return "application/octet-stream";
 }
 
-HttpServer::HttpResponse HttpServer::route_request(const HttpRequest& req) {
-    HttpResponse res;
-    res.content_type = "application/json";
-    add_cors_headers(res);
+static HttpResponse handle_static_file(const std::string& path) {
+    HttpResponse response;
     
-    // Handle CORS preflight
-    if (req.method == "OPTIONS") {
-        return handle_cors_preflight(req);
-    }
+    std::filesystem::path basePath = std::filesystem::current_path() / "frontend";
+    std::filesystem::path filePath = basePath;
     
-    // Route to appropriate handler
-    if (req.path == "/api/exec" && req.method == "POST") {
-        return handle_exec(req);
-    } else if (req.path == "/api/keys" && req.method == "GET") {
-        return handle_keys(req);
-    } else if (req.path == "/api/stats" && req.method == "GET") {
-        return handle_stats(req);
-    } else if (req.path == "/api/benchmark" && req.method == "POST") {
-        return handle_benchmark(req);
-    } else if (req.path == "/api/commands" && req.method == "GET") {
-        return handle_commands(req);
+    if (path == "/" || path.empty()) {
+        filePath = basePath / "index.html";
     } else {
-        res.status_code = 404;
-        res.status_text = "Not Found";
-        res.body = R"({"error": "Endpoint not found"})";
+        // Remove leading slash and prevent directory traversal
+        std::string safePath = path.substr(1);
+        if (safePath.find("..") != std::string::npos) {
+            response.setError(403, "Forbidden");
+            return response;
+        }
+        filePath = basePath / safePath;
     }
     
-    return res;
+    if (!std::filesystem::exists(filePath)) {
+        response.setError(404, "Not Found");
+        return response;
+    }
+    
+    std::ifstream file(filePath, std::ios::binary);
+    if (!file) {
+        response.setError(500, "Internal Server Error");
+        return response;
+    }
+    
+    std::ostringstream oss;
+    oss << file.rdbuf();
+    response.body = oss.str();
+    response.contentType = get_mime_type(filePath.string());
+    
+    return response;
 }
 
-HttpServer::HttpResponse HttpServer::handle_cors_preflight(const HttpRequest& /*req*/) {
-    HttpResponse res;
-    res.status_code = 204;
-    res.status_text = "No Content";
-    res.content_type = "text/plain";
-    res.body = "";
-    add_cors_headers(res);
-    return res;
-}
-
-HttpServer::HttpResponse HttpServer::handle_exec(const HttpRequest& req) {
-    HttpResponse res;
-    res.content_type = "application/json";
-    add_cors_headers(res);
+static HttpResponse handle_api_exec(const HttpRequest& req) {
+    HttpResponse response;
     
     try {
-        nlohmann::json input = nlohmann::json::parse(req.body);
+        nlohmann::json jsonReq = nlohmann::json::parse(req.body);
         
-        if (!input.contains("command") || !input["command"].is_string()) {
-            res.status_code = 400;
-            res.status_text = "Bad Request";
-            res.body = R"({"error": "Missing 'command' field"})";
-            return res;
+        std::string command;
+        if (jsonReq.contains("command")) {
+            command = jsonReq["command"].get<std::string>();
+        } else {
+            response.setError(400, "Missing 'command' field");
+            return response;
         }
         
-        std::string command_str = input["command"];
-        
-        // Parse command string into tokens
+        // Parse command into tokens
         std::vector<std::string> tokens;
-        bool in_quotes = false;
-        std::string current_token;
+        std::istringstream iss(command);
+        std::string token;
+        bool inQuotes = false;
+        std::string current;
         
-        for (char c : command_str) {
+        for (char c : command) {
             if (c == '"') {
-                in_quotes = !in_quotes;
-            } else if (c == ' ' && !in_quotes) {
-                if (!current_token.empty()) {
-                    tokens.push_back(current_token);
-                    current_token.clear();
+                inQuotes = !inQuotes;
+            } else if (c == ' ' && !inQuotes) {
+                if (!current.empty()) {
+                    tokens.push_back(current);
+                    current.clear();
                 }
             } else {
-                current_token += c;
+                current += c;
             }
         }
-        if (!current_token.empty()) {
-            tokens.push_back(current_token);
+        if (!current.empty()) {
+            tokens.push_back(current);
         }
         
         if (tokens.empty()) {
-            res.status_code = 400;
-            res.status_text = "Bad Request";
-            res.body = R"({"error": "Empty command"})";
-            return res;
-        }
-        
-        // Convert command to lowercase
-        tokens[0] = to_lower(tokens[0]);
-        
-        // Check if command exists
-        if (!command_exists(tokens[0])) {
-            res.status_code = 400;
-            res.status_text = "Bad Request";
-            nlohmann::json err;
-            err["error"] = "Unknown command: " + tokens[0];
-            res.body = err.dump();
-            return res;
+            response.setError(400, "Empty command");
+            return response;
         }
         
         // Execute command
-        redis_func_type func = get_redis_func(tokens[0]);
-        auto result = func(tokens);
-        std::string resp_output = result->serialize();
+        std::string cmd = to_lower(tokens[0]);
+        auto redis_func = get_redis_func(cmd);
         
-        // Parse RESP response for JSON output
-        nlohmann::json output;
-        output["raw"] = resp_output;
-        output["command"] = command_str;
-        
-        // Simple parsing of RESP for display
-        if (!resp_output.empty()) {
-            char type = resp_output[0];
-            std::string content = resp_output.substr(1);
-            // Remove trailing CRLF
-            while (!content.empty() && (content.back() == '\r' || content.back() == '\n')) {
-                content.pop_back();
-            }
-            
-            switch (type) {
-                case '+': // Simple string
-                    output["type"] = "string";
-                    output["value"] = content;
-                    break;
-                case '-': // Error
-                    output["type"] = "error";
-                    output["value"] = content;
-                    break;
-                case ':': // Integer
-                    output["type"] = "integer";
-                    output["value"] = std::stoll(content);
-                    break;
-                case '$': // Bulk string
-                    output["type"] = "bulk";
-                    if (content == "-1") {
-                        output["value"] = nullptr;
-                    } else {
-                        // Extract actual string after length
-                        size_t crlf = content.find("\r\n");
-                        if (crlf != std::string::npos) {
-                            output["value"] = content.substr(crlf + 2);
-                        } else {
-                            output["value"] = content;
-                        }
-                    }
-                    break;
-                case '*': // Array
-                    output["type"] = "array";
-                    output["value"] = resp_output; // Return raw for arrays
-                    break;
-                default:
-                    output["type"] = "unknown";
-                    output["value"] = resp_output;
-            }
+        if (!redis_func) {
+            nlohmann::json result;
+            result["error"] = "Unknown command: " + cmd;
+            response.setJson(result.dump());
+            return response;
         }
         
-        res.status_code = 200;
-        res.status_text = "OK";
-        res.body = output.dump();
+        auto output = redis_func(tokens);
         
+        nlohmann::json result;
+        result["result"] = output->toJson();
+        result["type"] = output->getTypeName();
+        response.setJson(result.dump());
+        
+    } catch (const nlohmann::json::exception& e) {
+        response.setError(400, std::string("JSON parse error: ") + e.what());
     } catch (const std::exception& e) {
-        res.status_code = 500;
-        res.status_text = "Internal Server Error";
-        nlohmann::json err;
-        err["error"] = e.what();
-        res.body = err.dump();
+        response.setError(500, e.what());
     }
     
-    return res;
+    return response;
 }
 
-HttpServer::HttpResponse HttpServer::handle_keys(const HttpRequest& /*req*/) {
-    HttpResponse res;
-    res.content_type = "application/json";
-    add_cors_headers(res);
+static HttpResponse handle_api_stats(const HttpRequest&) {
+    HttpResponse response;
     
-    try {
-        auto keys = RedisStore::getInstance().getAllKeys();
-        nlohmann::json output;
-        output["keys"] = nlohmann::json::array();
-        
-        for (const auto& [key, type] : keys) {
-            nlohmann::json key_obj;
-            key_obj["key"] = key;
-            key_obj["type"] = type;
-            
-            // Get value preview
-            if (type == "string") {
-                std::string value;
-                if (RedisStore::getInstance().get(key, value)) {
-                    key_obj["value"] = value.substr(0, 100); // Truncate for preview
-                }
-            } else if (type == "list") {
-                auto values = RedisStore::getInstance().lrange(key, 0, 4);
-                key_obj["preview"] = values;
-                key_obj["length"] = RedisStore::getInstance().lrange(key, 0, -1).size();
-            }
-            
-            output["keys"].push_back(key_obj);
-        }
-        
-        res.status_code = 200;
-        res.status_text = "OK";
-        res.body = output.dump();
-        
-    } catch (const std::exception& e) {
-        res.status_code = 500;
-        res.status_text = "Internal Server Error";
-        nlohmann::json err;
-        err["error"] = e.what();
-        res.body = err.dump();
+    auto stats = Store::getInstance().getStats();
+    nlohmann::json j;
+    to_json(j, stats);
+    
+    // Add HTTP stats
+    j["http_requests"] = g_httpRequests.load();
+    j["http_connections"] = g_httpConnections.load();
+    j["http_errors"] = g_httpErrors.load();
+    
+    // Add thread pool stats
+    j["client_pool_active"] = getClientThreadPool().getActiveThreads();
+    j["client_pool_queue"] = getClientThreadPool().getQueueSize();
+    j["tasks_completed"] = getClientThreadPool().getTasksCompleted();
+    
+    response.setJson(j.dump());
+    return response;
+}
+
+static HttpResponse handle_api_keys(const HttpRequest&) {
+    HttpResponse response;
+    
+    auto keys = Store::getInstance().keys("*");
+    nlohmann::json result = nlohmann::json::array();
+    
+    for (const auto& key : keys) {
+        nlohmann::json keyObj;
+        keyObj["key"] = key;
+        keyObj["type"] = Store::getInstance().type(key);
+        result.push_back(keyObj);
     }
     
-    return res;
+    response.setJson(result.dump());
+    return response;
 }
 
-HttpServer::HttpResponse HttpServer::handle_stats(const HttpRequest& /*req*/) {
-    HttpResponse res;
-    res.content_type = "application/json";
-    add_cors_headers(res);
+static HttpResponse handle_api_benchmark(const HttpRequest& req) {
+    HttpResponse response;
     
     try {
-        auto stats = RedisStore::getInstance().getStats();
+        nlohmann::json jsonReq = nlohmann::json::parse(req.body);
         
-        nlohmann::json output;
-        output["string_keys"] = stats.string_keys;
-        output["list_keys"] = stats.list_keys;
-        output["total_items"] = stats.total_items;
-        output["port"] = GlobalConfig.port;
-        output["http_port"] = GlobalConfig.http_port;
-        output["version"] = "1.0.0";
+        std::string operation = jsonReq.value("operation", "set");
+        int iterations = jsonReq.value("iterations", 10000);
+        int payloadSize = jsonReq.value("payload_size", 10);
         
-        res.status_code = 200;
-        res.status_text = "OK";
-        res.body = output.dump();
+        // Limit iterations for safety
+        iterations = std::min(iterations, 1000000);
+        payloadSize = std::min(payloadSize, 10000);
         
-    } catch (const std::exception& e) {
-        res.status_code = 500;
-        res.status_text = "Internal Server Error";
-        nlohmann::json err;
-        err["error"] = e.what();
-        res.body = err.dump();
-    }
-    
-    return res;
-}
-
-HttpServer::HttpResponse HttpServer::handle_benchmark(const HttpRequest& req) {
-    HttpResponse res;
-    res.content_type = "application/json";
-    add_cors_headers(res);
-    
-    try {
-        nlohmann::json input = nlohmann::json::parse(req.body);
+        std::string payload(payloadSize, 'x');
+        auto& store = Store::getInstance();
         
-        std::string operation = input.value("operation", "set");
-        int iterations = input.value("iterations", 10000);
-        int payload_size = input.value("payload_size", 100);
-        
-        // Generate random payload
-        std::string payload(payload_size, 'x');
-        std::random_device rd;
-        std::mt19937 gen(rd());
-        for (char& c : payload) {
-            c = 'a' + (gen() % 26);
-        }
-        
+        auto start = std::chrono::high_resolution_clock::now();
         std::vector<double> latencies;
         latencies.reserve(iterations);
         
-        auto total_start = std::chrono::high_resolution_clock::now();
-        
-        for (int i = 0; i < iterations; i++) {
-            std::string key = "bench_key_" + std::to_string(i);
-            
-            auto op_start = std::chrono::high_resolution_clock::now();
+        for (int i = 0; i < iterations; ++i) {
+            std::string key = "bench:" + std::to_string(i);
+            auto opStart = std::chrono::high_resolution_clock::now();
             
             if (operation == "set") {
-                RedisStore::getInstance().set(key, payload);
+                store.set(key, payload);
             } else if (operation == "get") {
                 std::string value;
-                RedisStore::getInstance().get(key, value);
+                store.get(key, value);
             } else if (operation == "incr") {
-                RedisStore::getInstance().set(key, "0");
-                RedisStore::getInstance().incr(key);
+                try { store.incr(key); } catch (...) {}
             } else if (operation == "lpush") {
-                RedisStore::getInstance().lpush(key, {payload});
+                store.lpush(key, {payload});
             }
             
-            auto op_end = std::chrono::high_resolution_clock::now();
-            double latency_us = std::chrono::duration<double, std::micro>(op_end - op_start).count();
-            latencies.push_back(latency_us);
+            auto opEnd = std::chrono::high_resolution_clock::now();
+            latencies.push_back(std::chrono::duration<double, std::micro>(opEnd - opStart).count());
         }
         
-        auto total_end = std::chrono::high_resolution_clock::now();
-        double total_time_s = std::chrono::duration<double>(total_end - total_start).count();
+        auto end = std::chrono::high_resolution_clock::now();
+        double totalMs = std::chrono::duration<double, std::milli>(end - start).count();
         
-        // Calculate statistics
+        // Sort latencies for percentiles
         std::sort(latencies.begin(), latencies.end());
         
-        double ops_per_sec = iterations / total_time_s;
-        double avg_latency = 0;
-        for (double l : latencies) avg_latency += l;
-        avg_latency /= latencies.size();
+        double p50 = latencies[iterations * 50 / 100];
+        double p95 = latencies[iterations * 95 / 100];
+        double p99 = latencies[iterations * 99 / 100];
+        double avg = 0;
+        for (double l : latencies) avg += l;
+        avg /= iterations;
         
-        double p50 = latencies[latencies.size() * 50 / 100];
-        double p95 = latencies[latencies.size() * 95 / 100];
-        double p99 = latencies[latencies.size() * 99 / 100];
-        double min_latency = latencies.front();
-        double max_latency = latencies.back();
+        nlohmann::json result;
+        result["operation"] = operation;
+        result["iterations"] = iterations;
+        result["total_time_ms"] = totalMs;
+        result["ops_per_sec"] = (iterations / totalMs) * 1000;
+        result["avg_latency_us"] = avg;
+        result["p50_latency_us"] = p50;
+        result["p95_latency_us"] = p95;
+        result["p99_latency_us"] = p99;
         
-        // Clean up benchmark keys
-        for (int i = 0; i < iterations; i++) {
-            RedisStore::getInstance().erase("bench_key_" + std::to_string(i));
+        response.setJson(result.dump());
+        
+    } catch (const std::exception& e) {
+        response.setError(400, e.what());
+    }
+    
+    return response;
+}
+
+static HttpResponse handle_api_commands(const HttpRequest&) {
+    HttpResponse response;
+    
+    auto commands = get_all_commands();
+    nlohmann::json result = nlohmann::json::array();
+    
+    for (const auto& cmd : commands) {
+        result.push_back(cmd);
+    }
+    
+    response.setJson(result.dump());
+    return response;
+}
+
+static void handle_http_client(int client_fd) {
+    g_httpConnections++;
+    g_httpRequests++;
+    
+    set_socket_timeout(client_fd, g_httpConfig.readTimeoutMs);
+    
+    HttpRequest req = parse_request(client_fd);
+    HttpResponse response;
+    
+    if (req.method.empty()) {
+        response.setError(400, "Bad Request");
+    } else if (req.method == "OPTIONS") {
+        // CORS preflight
+        response.statusCode = 204;
+        response.statusText = "No Content";
+        response.body = "";
+    } else if (req.path == "/api/exec" && req.method == "POST") {
+        response = handle_api_exec(req);
+    } else if (req.path == "/api/stats") {
+        response = handle_api_stats(req);
+    } else if (req.path == "/api/keys") {
+        response = handle_api_keys(req);
+    } else if (req.path == "/api/benchmark" && req.method == "POST") {
+        response = handle_api_benchmark(req);
+    } else if (req.path == "/api/commands") {
+        response = handle_api_commands(req);
+    } else if (req.method == "GET") {
+        response = handle_static_file(req.path);
+    } else {
+        response.setError(404, "Not Found");
+    }
+    
+    if (response.statusCode >= 400) {
+        g_httpErrors++;
+    }
+    
+    send_response(client_fd, response);
+    CLOSE_SOCKET(client_fd);
+    g_httpConnections--;
+}
+
+static void http_server_thread(int port) {
+    int server_fd;
+#ifdef _WIN32
+    server_fd = static_cast<int>(socket(AF_INET, SOCK_STREAM, 0));
+#else
+    server_fd = socket(AF_INET, SOCK_STREAM, 0);
+#endif
+    
+    if (server_fd < 0) {
+        LOG_ERROR("Failed to create HTTP socket");
+        return;
+    }
+    
+    int reuse = 1;
+#ifdef _WIN32
+    setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, 
+               reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+#else
+    setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+#endif
+    
+    struct sockaddr_in addr;
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    addr.sin_addr.s_addr = INADDR_ANY;
+    
+    if (bind(server_fd, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
+        LOG_ERROR("Failed to bind HTTP socket to port ", port);
+        CLOSE_SOCKET(server_fd);
+        return;
+    }
+    
+    if (listen(server_fd, SOMAXCONN) < 0) {
+        LOG_ERROR("Failed to listen on HTTP socket");
+        CLOSE_SOCKET(server_fd);
+        return;
+    }
+    
+    g_httpServerFd = server_fd;
+    g_httpRunning = true;
+    
+    LOG_INFO("HTTP API server listening on port: ", port);
+    
+    // Set non-blocking for shutdown checking
+#ifdef _WIN32
+    u_long mode = 1;
+    ioctlsocket(server_fd, FIONBIO, &mode);
+#else
+    int flags = fcntl(server_fd, F_GETFL, 0);
+    fcntl(server_fd, F_SETFL, flags | O_NONBLOCK);
+#endif
+    
+    auto& threadPool = getBackgroundThreadPool();
+    
+    while (!g_shutdownFlag.load()) {
+        struct sockaddr_in clientAddr;
+        socklen_t clientLen = sizeof(clientAddr);
+        
+#ifdef _WIN32
+        int client_fd = static_cast<int>(accept(server_fd, (struct sockaddr*)&clientAddr, &clientLen));
+        if (client_fd == INVALID_SOCKET) {
+            if (WSAGetLastError() == WSAEWOULDBLOCK) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                continue;
+            }
+            continue;
+        }
+#else
+        int client_fd = accept(server_fd, (struct sockaddr*)&clientAddr, &clientLen);
+        if (client_fd < 0) {
+            if (errno == EWOULDBLOCK || errno == EAGAIN) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                continue;
+            }
+            continue;
+        }
+#endif
+        
+        // Check connection limit
+        if (g_httpConnections.load() >= g_httpConfig.maxConnections) {
+            HttpResponse response;
+            response.setError(503, "Service Unavailable");
+            send_response(client_fd, response);
+            CLOSE_SOCKET(client_fd);
+            continue;
         }
         
-        nlohmann::json output;
-        output["operation"] = operation;
-        output["iterations"] = iterations;
-        output["payload_size"] = payload_size;
-        output["total_time_s"] = total_time_s;
-        output["ops_per_sec"] = ops_per_sec;
-        output["latency_us"] = {
-            {"avg", avg_latency},
-            {"min", min_latency},
-            {"max", max_latency},
-            {"p50", p50},
-            {"p95", p95},
-            {"p99", p99}
-        };
-        
-        res.status_code = 200;
-        res.status_text = "OK";
-        res.body = output.dump();
-        
-    } catch (const std::exception& e) {
-        res.status_code = 500;
-        res.status_text = "Internal Server Error";
-        nlohmann::json err;
-        err["error"] = e.what();
-        res.body = err.dump();
+        threadPool.execute([client_fd]() {
+            handle_http_client(client_fd);
+        });
     }
     
-    return res;
+    CLOSE_SOCKET(server_fd);
+    g_httpRunning = false;
+    LOG_INFO("HTTP server stopped");
 }
 
-HttpServer::HttpResponse HttpServer::handle_commands(const HttpRequest& /*req*/) {
-    HttpResponse res;
-    res.content_type = "application/json";
-    add_cors_headers(res);
-    
-    try {
-        auto commands = get_all_commands();
-        
-        nlohmann::json output;
-        output["commands"] = commands;
-        
-        res.status_code = 200;
-        res.status_text = "OK";
-        res.body = output.dump();
-        
-    } catch (const std::exception& e) {
-        res.status_code = 500;
-        res.status_text = "Internal Server Error";
-        nlohmann::json err;
-        err["error"] = e.what();
-        res.body = err.dump();
+void start_http_server_async(int port, const HttpServerConfig& config) {
+    g_httpConfig = config;
+    std::thread(http_server_thread, port).detach();
+}
+
+void stop_http_server() {
+    if (g_httpServerFd >= 0) {
+        CLOSE_SOCKET(g_httpServerFd);
+        g_httpServerFd = -1;
     }
-    
-    return res;
 }
 
-void start_http_server_async(int port) {
-    std::thread([port]() {
-        HttpServer server(port);
-        server.start();
-    }).detach();
+bool is_http_server_running() {
+    return g_httpRunning.load();
+}
+
+HttpStats get_http_stats() {
+    return {
+        g_httpRequests.load(),
+        g_httpConnections.load(),
+        g_httpErrors.load()
+    };
 }
 
 } // namespace raidriar

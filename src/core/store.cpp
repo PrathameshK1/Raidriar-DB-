@@ -1,307 +1,1133 @@
-#include <fstream>
-#include <filesystem>
-#include <mutex>
 #include "store.h"
 #include "../utils/config.h"
+#include "../utils/logger.h"
+#include <fstream>
+#include <filesystem>
+#include <regex>
+#include <random>
+#include <algorithm>
 
 namespace raidriar {
 
-RedisStore* RedisStore::_Instance = nullptr;
-std::mutex RedisStore::_Instancemutex;
-RedisStore::data_type RedisStore::data;
-RedisStore::list_type RedisStore::list_data;
-
-RedisStore& RedisStore::getInstance() {
-    if (_Instance == nullptr) {
-        std::lock_guard<std::mutex> lock(_Instancemutex);
-        if (_Instance == nullptr) {
-            _Instance = new RedisStore();
-        }
-    }
-    return *_Instance;
+// Meyer's Singleton - thread-safe by C++11 standard
+Store& Store::getInstance() {
+    static Store instance;
+    return instance;
 }
 
-void RedisStore::delInstance() {
-    if (_Instance != nullptr) {
-        std::lock_guard<std::mutex> lock(_Instancemutex);
-        if (_Instance != nullptr) {
-            _Instance->clear();
-            delete _Instance;
-            _Instance = nullptr;
-        }
-    }
+Store::Store() : _startTime(std::chrono::system_clock::now()) {
+    LOG_INFO("Store initialized");
 }
 
-void RedisStore::clear() {
-    {
-        std::unique_lock<std::shared_mutex> lock(_datamutex);
-        data.clear();
+// ==================== Helper Functions ====================
+
+std::chrono::system_clock::time_point Store::calculateExpiry(std::chrono::milliseconds ttl) const {
+    if (ttl == std::chrono::milliseconds::max()) {
+        return std::chrono::system_clock::time_point::max();
     }
-    {
-        std::unique_lock<std::shared_mutex> lock(_listmutex);
-        list_data.clear();
-    }
+    return std::chrono::system_clock::now() + ttl;
 }
 
-void RedisStore::set(const std::string& key, const std::string& value, 
-                     std::time_t expiry_epoch) {
-    std::unique_lock<std::shared_mutex> lock(_datamutex);
-    data[key] = {value, expiry_epoch};
-}
-
-static std::time_t now_epoch() {
-    auto now = std::chrono::system_clock::now();
-    return std::chrono::system_clock::to_time_t(now);
-}
-
-bool RedisStore::get(const std::string& key, std::string& value) const {
-    bool remove_key = false;
-    {
-        std::shared_lock<std::shared_mutex> lock(_datamutex);
-        auto it = data.find(key);
-        if (it != data.end()) {
-            if (it->second.expiry_epoch > now_epoch()) {
-                value = it->second.val;
-                return true;
-            } else {
-                remove_key = true;
-            }
-        }
-    }
-    if (remove_key) {
-        std::unique_lock<std::shared_mutex> lock(_datamutex);
-        data.erase(key);
+bool Store::isExpired(const std::string& key) const {
+    std::shared_lock<std::shared_mutex> lock(_stringsMutex);
+    auto it = _strings.find(key);
+    if (it != _strings.end() && it->second.hasExpiry()) {
+        return std::chrono::system_clock::now() >= it->second.expiry;
     }
     return false;
 }
 
-bool RedisStore::exists(const std::string& key) const {
-    std::string temp;
-    bool in_data = get(key, temp);
-    
-    std::shared_lock<std::shared_mutex> lock(_listmutex);
-    auto it = list_data.find(key);
-    bool in_list_data = (it != list_data.end());
-    
-    return in_data || in_list_data;
-}
-
-int RedisStore::erase(const std::string& key) {
-    {
-        std::unique_lock<std::shared_mutex> lockdata(_datamutex);
-        int in_data = data.erase(key);
-        if (in_data) {
-            return in_data;
+void Store::removeIfExpired(const std::string& key) {
+    if (isExpired(key)) {
+        std::unique_lock<std::shared_mutex> lock(_stringsMutex);
+        auto it = _strings.find(key);
+        if (it != _strings.end() && it->second.hasExpiry() && 
+            std::chrono::system_clock::now() >= it->second.expiry) {
+            _strings.erase(it);
+            _evictedKeys++;
         }
     }
-    {
-        std::unique_lock<std::shared_mutex> locklist(_listmutex);
-        int in_list_data = list_data.erase(key);
-        if (in_list_data) {
-            return in_list_data;
+}
+
+// ==================== String Operations ====================
+
+void Store::set(const std::string& key, const std::string& value, 
+                std::chrono::milliseconds ttl) {
+    auto expiry = calculateExpiry(ttl);
+    
+    std::unique_lock<std::shared_mutex> lock(_stringsMutex);
+    _strings[key] = {value, expiry};
+    
+    if (ttl != std::chrono::milliseconds::max()) {
+        std::lock_guard<std::mutex> expiryLock(_expiryMutex);
+        _expiryIndex.emplace(expiry, key);
+    }
+}
+
+void Store::setEx(const std::string& key, const std::string& value, 
+                  std::chrono::seconds ttl) {
+    set(key, value, std::chrono::duration_cast<std::chrono::milliseconds>(ttl));
+}
+
+void Store::setPx(const std::string& key, const std::string& value, 
+                  std::chrono::milliseconds ttl) {
+    set(key, value, ttl);
+}
+
+bool Store::get(const std::string& key, std::string& value) {
+    removeIfExpired(key);
+    
+    std::shared_lock<std::shared_mutex> lock(_stringsMutex);
+    auto it = _strings.find(key);
+    if (it != _strings.end()) {
+        if (!it->second.hasExpiry() || std::chrono::system_clock::now() < it->second.expiry) {
+            value = it->second.value;
+            return true;
         }
+    }
+    return false;
+}
+
+int64_t Store::incr(const std::string& key, int64_t delta) {
+    return incrBy(key, delta);
+}
+
+int64_t Store::decr(const std::string& key, int64_t delta) {
+    return incrBy(key, -delta);
+}
+
+int64_t Store::incrBy(const std::string& key, int64_t delta) {
+    std::unique_lock<std::shared_mutex> lock(_stringsMutex);
+    
+    auto it = _strings.find(key);
+    if (it != _strings.end()) {
+        if (it->second.hasExpiry() && std::chrono::system_clock::now() >= it->second.expiry) {
+            _strings.erase(it);
+            it = _strings.end();
+        }
+    }
+    
+    int64_t current = 0;
+    if (it != _strings.end()) {
+        try {
+            current = std::stoll(it->second.value);
+        } catch (const std::exception&) {
+            throw std::runtime_error("ERR value is not an integer or out of range");
+        }
+    }
+    
+    int64_t newValue = current + delta;
+    _strings[key] = {std::to_string(newValue), std::chrono::system_clock::time_point::max()};
+    return newValue;
+}
+
+bool Store::setNx(const std::string& key, const std::string& value) {
+    removeIfExpired(key);
+    
+    std::unique_lock<std::shared_mutex> lock(_stringsMutex);
+    if (_strings.find(key) != _strings.end()) {
+        return false;
+    }
+    _strings[key] = {value, std::chrono::system_clock::time_point::max()};
+    return true;
+}
+
+std::string Store::getSet(const std::string& key, const std::string& value) {
+    std::unique_lock<std::shared_mutex> lock(_stringsMutex);
+    
+    std::string oldValue;
+    auto it = _strings.find(key);
+    if (it != _strings.end()) {
+        oldValue = it->second.value;
+    }
+    
+    _strings[key] = {value, std::chrono::system_clock::time_point::max()};
+    return oldValue;
+}
+
+size_t Store::append(const std::string& key, const std::string& value) {
+    std::unique_lock<std::shared_mutex> lock(_stringsMutex);
+    
+    auto it = _strings.find(key);
+    if (it == _strings.end()) {
+        _strings[key] = {value, std::chrono::system_clock::time_point::max()};
+        return value.size();
+    }
+    
+    it->second.value += value;
+    return it->second.value.size();
+}
+
+size_t Store::strlen(const std::string& key) {
+    removeIfExpired(key);
+    
+    std::shared_lock<std::shared_mutex> lock(_stringsMutex);
+    auto it = _strings.find(key);
+    if (it != _strings.end()) {
+        return it->second.value.size();
     }
     return 0;
 }
 
-int64_t RedisStore::incr(const std::string& key, bool reverse) {
-    std::unique_lock<std::shared_mutex> lock(_datamutex);
-    auto it = data.find(key);
+// ==================== List Operations ====================
+
+size_t Store::lpush(const std::string& key, const std::vector<std::string>& values) {
+    std::unique_lock<std::shared_mutex> lock(_listsMutex);
     
-    if (it != data.end() && it->second.expiry_epoch > now_epoch()) {
-        int64_t int_val = std::stoll(it->second.val);
-        int delta = reverse ? -1 : 1;
-        it->second.val = std::to_string(int_val + delta);
-        return int_val + delta;
+    auto& list = _lists[key];
+    for (const auto& val : values) {
+        list.push_front(val);
+    }
+    return list.size();
+}
+
+size_t Store::rpush(const std::string& key, const std::vector<std::string>& values) {
+    std::unique_lock<std::shared_mutex> lock(_listsMutex);
+    
+    auto& list = _lists[key];
+    for (const auto& val : values) {
+        list.push_back(val);
+    }
+    return list.size();
+}
+
+std::string Store::lpop(const std::string& key) {
+    std::unique_lock<std::shared_mutex> lock(_listsMutex);
+    
+    auto it = _lists.find(key);
+    if (it == _lists.end() || it->second.empty()) {
+        return "";
+    }
+    
+    std::string value = it->second.front();
+    it->second.pop_front();
+    
+    if (it->second.empty()) {
+        _lists.erase(it);
+    }
+    
+    return value;
+}
+
+std::string Store::rpop(const std::string& key) {
+    std::unique_lock<std::shared_mutex> lock(_listsMutex);
+    
+    auto it = _lists.find(key);
+    if (it == _lists.end() || it->second.empty()) {
+        return "";
+    }
+    
+    std::string value = it->second.back();
+    it->second.pop_back();
+    
+    if (it->second.empty()) {
+        _lists.erase(it);
+    }
+    
+    return value;
+}
+
+std::vector<std::string> Store::lrange(const std::string& key, int64_t start, int64_t stop) {
+    std::shared_lock<std::shared_mutex> lock(_listsMutex);
+    
+    auto it = _lists.find(key);
+    if (it == _lists.end()) {
+        return {};
+    }
+    
+    const auto& list = it->second;
+    int64_t size = static_cast<int64_t>(list.size());
+    
+    // Handle negative indices
+    if (start < 0) start = std::max(int64_t(0), size + start);
+    if (stop < 0) stop = size + stop;
+    
+    // Bounds checking
+    if (start >= size || start > stop) {
+        return {};
+    }
+    stop = std::min(stop, size - 1);
+    
+    std::vector<std::string> result;
+    result.reserve(stop - start + 1);
+    for (int64_t i = start; i <= stop; ++i) {
+        result.push_back(list[i]);
+    }
+    return result;
+}
+
+size_t Store::llen(const std::string& key) {
+    std::shared_lock<std::shared_mutex> lock(_listsMutex);
+    
+    auto it = _lists.find(key);
+    return it != _lists.end() ? it->second.size() : 0;
+}
+
+bool Store::lset(const std::string& key, int64_t index, const std::string& value) {
+    std::unique_lock<std::shared_mutex> lock(_listsMutex);
+    
+    auto it = _lists.find(key);
+    if (it == _lists.end()) {
+        return false;
+    }
+    
+    int64_t size = static_cast<int64_t>(it->second.size());
+    if (index < 0) index = size + index;
+    
+    if (index < 0 || index >= size) {
+        return false;
+    }
+    
+    it->second[index] = value;
+    return true;
+}
+
+std::string Store::lindex(const std::string& key, int64_t index) {
+    std::shared_lock<std::shared_mutex> lock(_listsMutex);
+    
+    auto it = _lists.find(key);
+    if (it == _lists.end()) {
+        return "";
+    }
+    
+    int64_t size = static_cast<int64_t>(it->second.size());
+    if (index < 0) index = size + index;
+    
+    if (index < 0 || index >= size) {
+        return "";
+    }
+    
+    return it->second[index];
+}
+
+size_t Store::lrem(const std::string& key, int64_t count, const std::string& value) {
+    std::unique_lock<std::shared_mutex> lock(_listsMutex);
+    
+    auto it = _lists.find(key);
+    if (it == _lists.end()) {
+        return 0;
+    }
+    
+    auto& list = it->second;
+    size_t removed = 0;
+    
+    if (count == 0) {
+        // Remove all occurrences
+        auto newEnd = std::remove(list.begin(), list.end(), value);
+        removed = std::distance(newEnd, list.end());
+        list.erase(newEnd, list.end());
+    } else if (count > 0) {
+        // Remove first N occurrences
+        for (auto iter = list.begin(); iter != list.end() && removed < static_cast<size_t>(count);) {
+            if (*iter == value) {
+                iter = list.erase(iter);
+                ++removed;
+            } else {
+                ++iter;
+            }
+        }
     } else {
-        data[key] = {reverse ? "-1" : "1", LONG_MAX};
-        return reverse ? -1 : 1;
-    }
-}
-
-int RedisStore::lpush(const std::string& key, const std::vector<std::string>& vals, 
-                      bool reverse) {
-    std::unique_lock<std::shared_mutex> lock(_listmutex);
-
-    if (list_data.find(key) == list_data.end()) {
-        list_data[key] = {};
-    }
-
-    for (const auto& val : vals) {
-        if (reverse) {
-            list_data[key].push_back(val);
-        } else {
-            list_data[key].push_front(val);
-        }
-    }
-
-    return static_cast<int>(list_data[key].size());
-}
-
-std::vector<std::string> RedisStore::lrange(const std::string& key, int start, int end) {
-    std::shared_lock<std::shared_mutex> lock(_listmutex);
-    auto it = list_data.find(key);
-    
-    if (it == list_data.end()) {
-        return {};
-    }
-
-    int size = static_cast<int>(it->second.size());
-    
-    if (start < 0) {
-        start = size + start;
-        if (start < 0) return {};
-    }
-    if (end < 0) {
-        end = size + end;
-        if (end < 0) return {};
-    }
-    if (end >= size) {
-        end = size - 1;
-    }
-    if (start > end) {
-        return {};
-    }
-
-    std::vector<std::string> res;
-    for (int i = start; i <= end && i < size; i++) {
-        res.push_back(it->second[i]);
-    }
-    return res;
-}
-
-std::vector<std::pair<std::string, std::string>> RedisStore::getAllKeys() const {
-    std::vector<std::pair<std::string, std::string>> keys;
-    
-    {
-        std::shared_lock<std::shared_mutex> lock(_datamutex);
-        for (const auto& [key, entry] : data) {
-            if (entry.expiry_epoch > now_epoch()) {
-                keys.emplace_back(key, "string");
+        // Remove last N occurrences (from tail)
+        count = -count;
+        for (auto iter = list.rbegin(); iter != list.rend() && removed < static_cast<size_t>(count);) {
+            if (*iter == value) {
+                iter = decltype(iter)(list.erase(std::next(iter).base()));
+                ++removed;
+            } else {
+                ++iter;
             }
         }
     }
-    {
-        std::shared_lock<std::shared_mutex> lock(_listmutex);
-        for (const auto& [key, _] : list_data) {
-            keys.emplace_back(key, "list");
+    
+    if (list.empty()) {
+        _lists.erase(it);
+    }
+    
+    return removed;
+}
+
+// ==================== Hash Operations ====================
+
+bool Store::hset(const std::string& key, const std::string& field, const std::string& value) {
+    std::unique_lock<std::shared_mutex> lock(_hashesMutex);
+    
+    auto& hash = _hashes[key];
+    bool isNew = hash.find(field) == hash.end();
+    hash[field] = value;
+    return isNew;
+}
+
+bool Store::hget(const std::string& key, const std::string& field, std::string& value) {
+    std::shared_lock<std::shared_mutex> lock(_hashesMutex);
+    
+    auto it = _hashes.find(key);
+    if (it == _hashes.end()) {
+        return false;
+    }
+    
+    auto fieldIt = it->second.find(field);
+    if (fieldIt == it->second.end()) {
+        return false;
+    }
+    
+    value = fieldIt->second;
+    return true;
+}
+
+bool Store::hdel(const std::string& key, const std::string& field) {
+    std::unique_lock<std::shared_mutex> lock(_hashesMutex);
+    
+    auto it = _hashes.find(key);
+    if (it == _hashes.end()) {
+        return false;
+    }
+    
+    bool deleted = it->second.erase(field) > 0;
+    
+    if (it->second.empty()) {
+        _hashes.erase(it);
+    }
+    
+    return deleted;
+}
+
+bool Store::hexists(const std::string& key, const std::string& field) {
+    std::shared_lock<std::shared_mutex> lock(_hashesMutex);
+    
+    auto it = _hashes.find(key);
+    if (it == _hashes.end()) {
+        return false;
+    }
+    
+    return it->second.find(field) != it->second.end();
+}
+
+std::vector<std::pair<std::string, std::string>> Store::hgetall(const std::string& key) {
+    std::shared_lock<std::shared_mutex> lock(_hashesMutex);
+    
+    auto it = _hashes.find(key);
+    if (it == _hashes.end()) {
+        return {};
+    }
+    
+    std::vector<std::pair<std::string, std::string>> result;
+    result.reserve(it->second.size());
+    for (const auto& [field, value] : it->second) {
+        result.emplace_back(field, value);
+    }
+    return result;
+}
+
+std::vector<std::string> Store::hkeys(const std::string& key) {
+    std::shared_lock<std::shared_mutex> lock(_hashesMutex);
+    
+    auto it = _hashes.find(key);
+    if (it == _hashes.end()) {
+        return {};
+    }
+    
+    std::vector<std::string> result;
+    result.reserve(it->second.size());
+    for (const auto& [field, _] : it->second) {
+        result.push_back(field);
+    }
+    return result;
+}
+
+std::vector<std::string> Store::hvals(const std::string& key) {
+    std::shared_lock<std::shared_mutex> lock(_hashesMutex);
+    
+    auto it = _hashes.find(key);
+    if (it == _hashes.end()) {
+        return {};
+    }
+    
+    std::vector<std::string> result;
+    result.reserve(it->second.size());
+    for (const auto& [_, value] : it->second) {
+        result.push_back(value);
+    }
+    return result;
+}
+
+size_t Store::hlen(const std::string& key) {
+    std::shared_lock<std::shared_mutex> lock(_hashesMutex);
+    
+    auto it = _hashes.find(key);
+    return it != _hashes.end() ? it->second.size() : 0;
+}
+
+int64_t Store::hincrby(const std::string& key, const std::string& field, int64_t delta) {
+    std::unique_lock<std::shared_mutex> lock(_hashesMutex);
+    
+    auto& hash = _hashes[key];
+    int64_t current = 0;
+    
+    auto it = hash.find(field);
+    if (it != hash.end()) {
+        try {
+            current = std::stoll(it->second);
+        } catch (const std::exception&) {
+            throw std::runtime_error("ERR hash value is not an integer");
         }
     }
     
-    return keys;
+    int64_t newValue = current + delta;
+    hash[field] = std::to_string(newValue);
+    return newValue;
 }
 
-RedisStore::Stats RedisStore::getStats() const {
-    Stats stats{};
+size_t Store::hmset(const std::string& key, const std::vector<std::pair<std::string, std::string>>& fields) {
+    std::unique_lock<std::shared_mutex> lock(_hashesMutex);
     
-    {
-        std::shared_lock<std::shared_mutex> lock(_datamutex);
-        for (const auto& [_, entry] : data) {
-            if (entry.expiry_epoch > now_epoch()) {
-                stats.string_keys++;
-                stats.total_items++;
+    auto& hash = _hashes[key];
+    for (const auto& [field, value] : fields) {
+        hash[field] = value;
+    }
+    return fields.size();
+}
+
+// ==================== Set Operations ====================
+
+size_t Store::sadd(const std::string& key, const std::vector<std::string>& members) {
+    std::unique_lock<std::shared_mutex> lock(_setsMutex);
+    
+    auto& set = _sets[key];
+    size_t added = 0;
+    for (const auto& member : members) {
+        if (set.insert(member).second) {
+            ++added;
+        }
+    }
+    return added;
+}
+
+size_t Store::srem(const std::string& key, const std::vector<std::string>& members) {
+    std::unique_lock<std::shared_mutex> lock(_setsMutex);
+    
+    auto it = _sets.find(key);
+    if (it == _sets.end()) {
+        return 0;
+    }
+    
+    size_t removed = 0;
+    for (const auto& member : members) {
+        removed += it->second.erase(member);
+    }
+    
+    if (it->second.empty()) {
+        _sets.erase(it);
+    }
+    
+    return removed;
+}
+
+bool Store::sismember(const std::string& key, const std::string& member) {
+    std::shared_lock<std::shared_mutex> lock(_setsMutex);
+    
+    auto it = _sets.find(key);
+    if (it == _sets.end()) {
+        return false;
+    }
+    
+    return it->second.find(member) != it->second.end();
+}
+
+std::vector<std::string> Store::smembers(const std::string& key) {
+    std::shared_lock<std::shared_mutex> lock(_setsMutex);
+    
+    auto it = _sets.find(key);
+    if (it == _sets.end()) {
+        return {};
+    }
+    
+    return std::vector<std::string>(it->second.begin(), it->second.end());
+}
+
+size_t Store::scard(const std::string& key) {
+    std::shared_lock<std::shared_mutex> lock(_setsMutex);
+    
+    auto it = _sets.find(key);
+    return it != _sets.end() ? it->second.size() : 0;
+}
+
+std::string Store::spop(const std::string& key) {
+    std::unique_lock<std::shared_mutex> lock(_setsMutex);
+    
+    auto it = _sets.find(key);
+    if (it == _sets.end() || it->second.empty()) {
+        return "";
+    }
+    
+    // Get random element
+    auto randomIt = it->second.begin();
+    std::string value = *randomIt;
+    it->second.erase(randomIt);
+    
+    if (it->second.empty()) {
+        _sets.erase(it);
+    }
+    
+    return value;
+}
+
+std::vector<std::string> Store::sinter(const std::vector<std::string>& keys) {
+    std::shared_lock<std::shared_mutex> lock(_setsMutex);
+    
+    if (keys.empty()) return {};
+    
+    auto firstIt = _sets.find(keys[0]);
+    if (firstIt == _sets.end()) return {};
+    
+    std::unordered_set<std::string> result = firstIt->second;
+    
+    for (size_t i = 1; i < keys.size(); ++i) {
+        auto it = _sets.find(keys[i]);
+        if (it == _sets.end()) return {};
+        
+        std::unordered_set<std::string> intersection;
+        for (const auto& member : result) {
+            if (it->second.find(member) != it->second.end()) {
+                intersection.insert(member);
+            }
+        }
+        result = std::move(intersection);
+    }
+    
+    return std::vector<std::string>(result.begin(), result.end());
+}
+
+std::vector<std::string> Store::sunion(const std::vector<std::string>& keys) {
+    std::shared_lock<std::shared_mutex> lock(_setsMutex);
+    
+    std::unordered_set<std::string> result;
+    
+    for (const auto& key : keys) {
+        auto it = _sets.find(key);
+        if (it != _sets.end()) {
+            result.insert(it->second.begin(), it->second.end());
+        }
+    }
+    
+    return std::vector<std::string>(result.begin(), result.end());
+}
+
+std::vector<std::string> Store::sdiff(const std::vector<std::string>& keys) {
+    std::shared_lock<std::shared_mutex> lock(_setsMutex);
+    
+    if (keys.empty()) return {};
+    
+    auto firstIt = _sets.find(keys[0]);
+    if (firstIt == _sets.end()) return {};
+    
+    std::unordered_set<std::string> result = firstIt->second;
+    
+    for (size_t i = 1; i < keys.size(); ++i) {
+        auto it = _sets.find(keys[i]);
+        if (it != _sets.end()) {
+            for (const auto& member : it->second) {
+                result.erase(member);
             }
         }
     }
+    
+    return std::vector<std::string>(result.begin(), result.end());
+}
+
+// ==================== Key Operations ====================
+
+bool Store::exists(const std::string& key) {
+    removeIfExpired(key);
+    
     {
-        std::shared_lock<std::shared_mutex> lock(_listmutex);
-        stats.list_keys = list_data.size();
-        for (const auto& [_, list] : list_data) {
-            stats.total_items += list.size();
+        std::shared_lock<std::shared_mutex> lock(_stringsMutex);
+        if (_strings.find(key) != _strings.end()) return true;
+    }
+    {
+        std::shared_lock<std::shared_mutex> lock(_listsMutex);
+        if (_lists.find(key) != _lists.end()) return true;
+    }
+    {
+        std::shared_lock<std::shared_mutex> lock(_hashesMutex);
+        if (_hashes.find(key) != _hashes.end()) return true;
+    }
+    {
+        std::shared_lock<std::shared_mutex> lock(_setsMutex);
+        if (_sets.find(key) != _sets.end()) return true;
+    }
+    return false;
+}
+
+size_t Store::del(const std::vector<std::string>& keys) {
+    size_t deleted = 0;
+    
+    for (const auto& key : keys) {
+        bool found = false;
+        
+        {
+            std::unique_lock<std::shared_mutex> lock(_stringsMutex);
+            if (_strings.erase(key) > 0) found = true;
+        }
+        if (!found) {
+            std::unique_lock<std::shared_mutex> lock(_listsMutex);
+            if (_lists.erase(key) > 0) found = true;
+        }
+        if (!found) {
+            std::unique_lock<std::shared_mutex> lock(_hashesMutex);
+            if (_hashes.erase(key) > 0) found = true;
+        }
+        if (!found) {
+            std::unique_lock<std::shared_mutex> lock(_setsMutex);
+            if (_sets.erase(key) > 0) found = true;
+        }
+        
+        if (found) ++deleted;
+    }
+    
+    return deleted;
+}
+
+bool Store::expire(const std::string& key, std::chrono::seconds ttl) {
+    return pexpire(key, std::chrono::duration_cast<std::chrono::milliseconds>(ttl));
+}
+
+bool Store::pexpire(const std::string& key, std::chrono::milliseconds ttl) {
+    auto expiry = std::chrono::system_clock::now() + ttl;
+    return expireAt(key, expiry);
+}
+
+bool Store::expireAt(const std::string& key, std::chrono::system_clock::time_point expiry) {
+    std::unique_lock<std::shared_mutex> lock(_stringsMutex);
+    
+    auto it = _strings.find(key);
+    if (it == _strings.end()) {
+        return false;
+    }
+    
+    it->second.expiry = expiry;
+    
+    std::lock_guard<std::mutex> expiryLock(_expiryMutex);
+    _expiryIndex.emplace(expiry, key);
+    
+    return true;
+}
+
+int64_t Store::ttl(const std::string& key) {
+    auto pttlMs = pttl(key);
+    if (pttlMs < 0) return pttlMs;
+    return pttlMs / 1000;
+}
+
+int64_t Store::pttl(const std::string& key) {
+    std::shared_lock<std::shared_mutex> lock(_stringsMutex);
+    
+    auto it = _strings.find(key);
+    if (it == _strings.end()) {
+        return -2; // Key doesn't exist
+    }
+    
+    if (!it->second.hasExpiry()) {
+        return -1; // No expiry
+    }
+    
+    auto now = std::chrono::system_clock::now();
+    if (now >= it->second.expiry) {
+        return -2; // Expired
+    }
+    
+    auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+        it->second.expiry - now);
+    return remaining.count();
+}
+
+bool Store::persist(const std::string& key) {
+    std::unique_lock<std::shared_mutex> lock(_stringsMutex);
+    
+    auto it = _strings.find(key);
+    if (it == _strings.end()) {
+        return false;
+    }
+    
+    if (!it->second.hasExpiry()) {
+        return false;
+    }
+    
+    it->second.expiry = std::chrono::system_clock::time_point::max();
+    return true;
+}
+
+std::string Store::type(const std::string& key) {
+    removeIfExpired(key);
+    
+    {
+        std::shared_lock<std::shared_mutex> lock(_stringsMutex);
+        if (_strings.find(key) != _strings.end()) return "string";
+    }
+    {
+        std::shared_lock<std::shared_mutex> lock(_listsMutex);
+        if (_lists.find(key) != _lists.end()) return "list";
+    }
+    {
+        std::shared_lock<std::shared_mutex> lock(_hashesMutex);
+        if (_hashes.find(key) != _hashes.end()) return "hash";
+    }
+    {
+        std::shared_lock<std::shared_mutex> lock(_setsMutex);
+        if (_sets.find(key) != _sets.end()) return "set";
+    }
+    return "none";
+}
+
+bool Store::rename(const std::string& oldKey, const std::string& newKey) {
+    if (oldKey == newKey) return true;
+    
+    // Try strings first
+    {
+        std::unique_lock<std::shared_mutex> lock(_stringsMutex);
+        auto it = _strings.find(oldKey);
+        if (it != _strings.end()) {
+            _strings[newKey] = std::move(it->second);
+            _strings.erase(it);
+            return true;
+        }
+    }
+    
+    // Try lists
+    {
+        std::unique_lock<std::shared_mutex> lock(_listsMutex);
+        auto it = _lists.find(oldKey);
+        if (it != _lists.end()) {
+            _lists[newKey] = std::move(it->second);
+            _lists.erase(it);
+            return true;
+        }
+    }
+    
+    // Try hashes
+    {
+        std::unique_lock<std::shared_mutex> lock(_hashesMutex);
+        auto it = _hashes.find(oldKey);
+        if (it != _hashes.end()) {
+            _hashes[newKey] = std::move(it->second);
+            _hashes.erase(it);
+            return true;
+        }
+    }
+    
+    // Try sets
+    {
+        std::unique_lock<std::shared_mutex> lock(_setsMutex);
+        auto it = _sets.find(oldKey);
+        if (it != _sets.end()) {
+            _sets[newKey] = std::move(it->second);
+            _sets.erase(it);
+            return true;
+        }
+    }
+    
+    return false;
+}
+
+bool Store::renameNx(const std::string& oldKey, const std::string& newKey) {
+    if (exists(newKey)) {
+        return false;
+    }
+    return rename(oldKey, newKey);
+}
+
+std::vector<std::string> Store::keys(const std::string& pattern) {
+    std::vector<std::string> result;
+    
+    // Convert glob pattern to regex
+    std::string regexPattern;
+    for (char c : pattern) {
+        switch (c) {
+            case '*': regexPattern += ".*"; break;
+            case '?': regexPattern += "."; break;
+            case '.': case '[': case ']': case '(': case ')':
+            case '{': case '}': case '\\': case '^': case '$':
+            case '+': case '|':
+                regexPattern += '\\';
+                regexPattern += c;
+                break;
+            default:
+                regexPattern += c;
+        }
+    }
+    
+    std::regex re(regexPattern);
+    
+    auto addMatchingKeys = [&](const auto& container, auto& mutex) {
+        std::shared_lock<std::shared_mutex> lock(mutex);
+        for (const auto& [key, _] : container) {
+            if (std::regex_match(key, re)) {
+                result.push_back(key);
+            }
+        }
+    };
+    
+    addMatchingKeys(_strings, _stringsMutex);
+    addMatchingKeys(_lists, _listsMutex);
+    addMatchingKeys(_hashes, _hashesMutex);
+    addMatchingKeys(_sets, _setsMutex);
+    
+    return result;
+}
+
+// ==================== Database Operations ====================
+
+void Store::clear() {
+    {
+        std::unique_lock<std::shared_mutex> lock(_stringsMutex);
+        _strings.clear();
+    }
+    {
+        std::unique_lock<std::shared_mutex> lock(_listsMutex);
+        _lists.clear();
+    }
+    {
+        std::unique_lock<std::shared_mutex> lock(_hashesMutex);
+        _hashes.clear();
+    }
+    {
+        std::unique_lock<std::shared_mutex> lock(_setsMutex);
+        _sets.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(_expiryMutex);
+        _expiryIndex.clear();
+    }
+    
+    LOG_INFO("Database cleared");
+}
+
+size_t Store::dbsize() {
+    size_t size = 0;
+    
+    {
+        std::shared_lock<std::shared_mutex> lock(_stringsMutex);
+        size += _strings.size();
+    }
+    {
+        std::shared_lock<std::shared_mutex> lock(_listsMutex);
+        size += _lists.size();
+    }
+    {
+        std::shared_lock<std::shared_mutex> lock(_hashesMutex);
+        size += _hashes.size();
+    }
+    {
+        std::shared_lock<std::shared_mutex> lock(_setsMutex);
+        size += _sets.size();
+    }
+    
+    return size;
+}
+
+bool Store::dump() {
+    try {
+        nlohmann::json json;
+        
+        // Serialize strings with expiry
+        {
+            std::shared_lock<std::shared_mutex> lock(_stringsMutex);
+            nlohmann::json stringsJson;
+            for (const auto& [key, entry] : _strings) {
+                auto expiryMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    entry.expiry.time_since_epoch()).count();
+                stringsJson[key] = {{"value", entry.value}, {"expiry", expiryMs}};
+            }
+            json["strings"] = stringsJson;
+        }
+        
+        // Serialize lists
+        {
+            std::shared_lock<std::shared_mutex> lock(_listsMutex);
+            nlohmann::json listsJson;
+            for (const auto& [key, list] : _lists) {
+                listsJson[key] = std::vector<std::string>(list.begin(), list.end());
+            }
+            json["lists"] = listsJson;
+        }
+        
+        // Serialize hashes
+        {
+            std::shared_lock<std::shared_mutex> lock(_hashesMutex);
+            json["hashes"] = _hashes;
+        }
+        
+        // Serialize sets
+        {
+            std::shared_lock<std::shared_mutex> lock(_setsMutex);
+            nlohmann::json setsJson;
+            for (const auto& [key, set] : _sets) {
+                setsJson[key] = std::vector<std::string>(set.begin(), set.end());
+            }
+            json["sets"] = setsJson;
+        }
+        
+        // Write to file
+        std::filesystem::path dataDir = std::filesystem::current_path() / "data";
+        if (!std::filesystem::exists(dataDir)) {
+            std::filesystem::create_directories(dataDir);
+        }
+        
+        std::filesystem::path statePath = dataDir / STATEFILE;
+        std::ofstream file(statePath);
+        file << json.dump(2) << std::endl;
+        
+        LOG_INFO("Database saved to ", statePath.string());
+        return true;
+        
+    } catch (const std::exception& e) {
+        LOG_ERROR("Failed to save database: ", e.what());
+        return false;
+    }
+}
+
+bool Store::restore() {
+    try {
+        std::filesystem::path statePath = std::filesystem::current_path() / "data" / STATEFILE;
+        
+        if (!std::filesystem::exists(statePath)) {
+            LOG_INFO("No state file found at ", statePath.string());
+            return false;
+        }
+        
+        std::ifstream file(statePath);
+        nlohmann::json json = nlohmann::json::parse(file);
+        
+        // Restore strings
+        if (json.contains("strings")) {
+            std::unique_lock<std::shared_mutex> lock(_stringsMutex);
+            for (auto& [key, entry] : json["strings"].items()) {
+                StringEntry se;
+                se.value = entry["value"].get<std::string>();
+                auto expiryMs = entry["expiry"].get<int64_t>();
+                se.expiry = std::chrono::system_clock::time_point(
+                    std::chrono::milliseconds(expiryMs));
+                _strings[key] = se;
+            }
+        }
+        
+        // Restore lists
+        if (json.contains("lists")) {
+            std::unique_lock<std::shared_mutex> lock(_listsMutex);
+            for (auto& [key, list] : json["lists"].items()) {
+                std::deque<std::string> dq;
+                for (const auto& item : list) {
+                    dq.push_back(item.get<std::string>());
+                }
+                _lists[key] = dq;
+            }
+        }
+        
+        // Restore hashes
+        if (json.contains("hashes")) {
+            std::unique_lock<std::shared_mutex> lock(_hashesMutex);
+            _hashes = json["hashes"].get<std::unordered_map<std::string, 
+                std::unordered_map<std::string, std::string>>>();
+        }
+        
+        // Restore sets
+        if (json.contains("sets")) {
+            std::unique_lock<std::shared_mutex> lock(_setsMutex);
+            for (auto& [key, set] : json["sets"].items()) {
+                std::unordered_set<std::string> s;
+                for (const auto& item : set) {
+                    s.insert(item.get<std::string>());
+                }
+                _sets[key] = s;
+            }
+        }
+        
+        LOG_INFO("Database restored from ", statePath.string(), 
+                 " (", dbsize(), " keys)");
+        return true;
+        
+    } catch (const std::exception& e) {
+        LOG_ERROR("Failed to restore database: ", e.what());
+        return false;
+    }
+}
+
+// ==================== Expiry Management ====================
+
+void Store::runExpiryEviction() {
+    auto now = std::chrono::system_clock::now();
+    std::vector<std::string> keysToDelete;
+    
+    {
+        std::lock_guard<std::mutex> lock(_expiryMutex);
+        
+        auto it = _expiryIndex.begin();
+        while (it != _expiryIndex.end() && it->first <= now) {
+            keysToDelete.push_back(it->second);
+            it = _expiryIndex.erase(it);
+        }
+    }
+    
+    if (!keysToDelete.empty()) {
+        del(keysToDelete);
+        _evictedKeys += keysToDelete.size();
+        LOG_DEBUG("Evicted ", keysToDelete.size(), " expired keys");
+    }
+}
+
+size_t Store::getExpiredKeysCount() const {
+    return _evictedKeys.load();
+}
+
+// ==================== Statistics ====================
+
+Store::Stats Store::getStats() const {
+    Stats stats;
+    stats.startTime = _startTime;
+    stats.evictedKeys = _evictedKeys.load();
+    
+    {
+        std::shared_lock<std::shared_mutex> lock(_stringsMutex);
+        stats.stringKeys = _strings.size();
+        stats.totalItems += stats.stringKeys;
+    }
+    {
+        std::shared_lock<std::shared_mutex> lock(_listsMutex);
+        stats.listKeys = _lists.size();
+        for (const auto& [_, list] : _lists) {
+            stats.totalItems += list.size();
+        }
+    }
+    {
+        std::shared_lock<std::shared_mutex> lock(_hashesMutex);
+        stats.hashKeys = _hashes.size();
+        for (const auto& [_, hash] : _hashes) {
+            stats.totalItems += hash.size();
+        }
+    }
+    {
+        std::shared_lock<std::shared_mutex> lock(_setsMutex);
+        stats.setKeys = _sets.size();
+        for (const auto& [_, set] : _sets) {
+            stats.totalItems += set.size();
         }
     }
     
     return stats;
 }
 
-void to_json(nlohmann::json& j, const ValueEntry& v) {
-    j = nlohmann::json{{"val", v.val}, {"expiry_epoch", v.expiry_epoch}};
-}
-
-void from_json(const nlohmann::json& j, ValueEntry& v) {
-    j.at("val").get_to(v.val);
-    j.at("expiry_epoch").get_to(v.expiry_epoch);
-}
-
-bool RedisStore::dump() {
-    try {
-        nlohmann::json json;
-        {
-            std::shared_lock<std::shared_mutex> lockdata(_datamutex);
-            std::shared_lock<std::shared_mutex> locklist(_listmutex);
-            json["data"] = data;
-            json["list_data"] = list_data;
-        }
-        
-        std::filesystem::path current_path = std::filesystem::current_path();
-        std::filesystem::path data_dir = current_path / "data";
-        
-        // Create data directory if it doesn't exist
-        if (!std::filesystem::exists(data_dir)) {
-            std::filesystem::create_directories(data_dir);
-        }
-        
-        std::filesystem::path state = data_dir / STATEFILE;
-        std::ofstream outputFile(state);
-        outputFile << json.dump(4) << std::endl;
-        return true;
-        
-    } catch (const std::exception& e) {
-        std::cerr << "Dump failed: " << e.what() << std::endl;
-        return false;
-    }
-}
-
-bool RedisStore::restore() {
-    try {
-        std::unique_lock<std::shared_mutex> lockdata(_datamutex);
-        std::unique_lock<std::shared_mutex> locklist(_listmutex);
-
-        std::filesystem::path current_path = std::filesystem::current_path();
-        
-        // Try multiple locations for state file
-        std::vector<std::filesystem::path> search_paths = {
-            current_path / "data" / STATEFILE,
-            current_path / STATEFILE
-        };
-        
-        std::filesystem::path state;
-        bool found = false;
-        for (const auto& path : search_paths) {
-            if (std::filesystem::exists(path)) {
-                state = path;
-                found = true;
-                break;
-            }
-        }
-        
-        if (!found) {
-            return false;
-        }
-
-        std::ifstream inputFile(state);
-        nlohmann::json json = nlohmann::json::parse(inputFile);
-        
-        auto it_data = json.find("data");
-        if (it_data != json.end()) {
-            data = it_data.value();
-        } else {
-            throw RedisServerError("Could not find data map");
-        }
-        
-        auto it_list_data = json.find("list_data");
-        if (it_list_data != json.end()) {
-            list_data = it_list_data.value();
-        } else {
-            throw RedisServerError("Could not find list_data map");
-        }
-
-        return true;
-        
-    } catch (const std::exception& e) {
-        return false;
-    }
+void to_json(nlohmann::json& j, const Store::Stats& stats) {
+    auto uptime = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now() - stats.startTime).count();
+    
+    j = nlohmann::json{
+        {"string_keys", stats.stringKeys},
+        {"list_keys", stats.listKeys},
+        {"hash_keys", stats.hashKeys},
+        {"set_keys", stats.setKeys},
+        {"total_items", stats.totalItems},
+        {"evicted_keys", stats.evictedKeys},
+        {"uptime_seconds", uptime}
+    };
 }
 
 } // namespace raidriar
-

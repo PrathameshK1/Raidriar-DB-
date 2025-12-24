@@ -44,6 +44,9 @@ include_directories(${CMAKE_SOURCE_DIR}/src)
 set(UTILS_SOURCES
     src/utils/common.cpp
     src/utils/config.cpp
+    src/utils/logger.cpp
+    src/utils/thread_pool.cpp
+    src/utils/signal_handler.cpp
 )
 
 set(CORE_SOURCES
