@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <functional>
+#include <mutex>
 #include <vector>
 
 namespace raidriar {
@@ -42,4 +43,3 @@ private:
 extern std::atomic<bool> g_shutdownFlag;
 
 } // namespace raidriar
-

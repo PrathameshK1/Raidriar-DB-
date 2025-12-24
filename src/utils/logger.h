@@ -1,5 +1,10 @@
 #pragma once
 
+// Undefine Windows macros that conflict with our enum
+#ifdef ERROR
+#undef ERROR
+#endif
+
 #include <iostream>
 #include <sstream>
 #include <string>
@@ -15,7 +20,7 @@ enum class LogLevel {
     DEBUG = 0,
     INFO = 1,
     WARN = 2,
-    ERROR = 3,
+    ERR = 3,    // Renamed from ERROR to avoid Windows macro conflict
     FATAL = 4
 };
 
@@ -47,7 +52,7 @@ public:
     
     template<typename... Args>
     void error(const char* file, int line, Args&&... args) {
-        log(LogLevel::ERROR, file, line, std::forward<Args>(args)...);
+        log(LogLevel::ERR, file, line, std::forward<Args>(args)...);
     }
     
     template<typename... Args>
@@ -92,4 +97,3 @@ private:
 #define LOG_FATAL(...) raidriar::Logger::getInstance().fatal(__FILE__, __LINE__, __VA_ARGS__)
 
 } // namespace raidriar
-

@@ -1,11 +1,17 @@
 #include "signal_handler.h"
 #include "logger.h"
 #include <csignal>
+#include <cstring>
 #include <thread>
 #include <chrono>
 
 #ifdef _WIN32
 #include <windows.h>
+#include <io.h>
+#define WRITE_FD(fd, buf, len) _write(fd, buf, static_cast<unsigned int>(len))
+#else
+#include <unistd.h>
+#define WRITE_FD(fd, buf, len) write(fd, buf, len)
 #endif
 
 namespace raidriar {
@@ -14,22 +20,11 @@ std::atomic<bool> g_shutdownFlag{false};
 
 // Signal handler function (must be static/global for signal())
 static void signalCallback(int signum) {
-    const char* signalName = "UNKNOWN";
-    switch (signum) {
-        case SIGINT:  signalName = "SIGINT"; break;
-        case SIGTERM: signalName = "SIGTERM"; break;
-#ifndef _WIN32
-        case SIGHUP:  signalName = "SIGHUP"; break;
-#endif
-    }
+    (void)signum;  // Unused parameter
     
     // Use write() for async-signal-safety (cout is not safe)
     const char* msg = "\n[SIGNAL] Shutdown requested\n";
-    #ifdef _WIN32
-    _write(1, msg, strlen(msg));
-    #else
-    (void)write(1, msg, strlen(msg));
-    #endif
+    WRITE_FD(1, msg, strlen(msg));
     
     g_shutdownFlag.store(true);
     SignalHandler::getInstance().requestShutdown();
@@ -110,4 +105,3 @@ void SignalHandler::waitForShutdown() {
 }
 
 } // namespace raidriar
-

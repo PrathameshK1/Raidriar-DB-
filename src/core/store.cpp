@@ -972,7 +972,7 @@ bool Store::dump() {
             std::filesystem::create_directories(dataDir);
         }
         
-        std::filesystem::path statePath = dataDir / STATEFILE;
+        std::filesystem::path statePath = dataDir / GlobalConfig.statefile;
         std::ofstream file(statePath);
         file << json.dump(2) << std::endl;
         
@@ -987,7 +987,7 @@ bool Store::dump() {
 
 bool Store::restore() {
     try {
-        std::filesystem::path statePath = std::filesystem::current_path() / "data" / STATEFILE;
+        std::filesystem::path statePath = std::filesystem::current_path() / "data" / GlobalConfig.statefile;
         
         if (!std::filesystem::exists(statePath)) {
             LOG_INFO("No state file found at ", statePath.string());

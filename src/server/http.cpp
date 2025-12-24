@@ -196,15 +196,21 @@ static void send_response(int client_fd, const HttpResponse& response) {
     }
 }
 
+// C++17 compatible ends_with helper
+static bool endsWith(const std::string& str, const std::string& suffix) {
+    if (suffix.size() > str.size()) return false;
+    return str.compare(str.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
 static std::string get_mime_type(const std::string& path) {
-    if (path.ends_with(".html")) return "text/html; charset=utf-8";
-    if (path.ends_with(".css")) return "text/css; charset=utf-8";
-    if (path.ends_with(".js")) return "application/javascript; charset=utf-8";
-    if (path.ends_with(".json")) return "application/json";
-    if (path.ends_with(".png")) return "image/png";
-    if (path.ends_with(".jpg") || path.ends_with(".jpeg")) return "image/jpeg";
-    if (path.ends_with(".svg")) return "image/svg+xml";
-    if (path.ends_with(".ico")) return "image/x-icon";
+    if (endsWith(path, ".html")) return "text/html; charset=utf-8";
+    if (endsWith(path, ".css")) return "text/css; charset=utf-8";
+    if (endsWith(path, ".js")) return "application/javascript; charset=utf-8";
+    if (endsWith(path, ".json")) return "application/json";
+    if (endsWith(path, ".png")) return "image/png";
+    if (endsWith(path, ".jpg") || endsWith(path, ".jpeg")) return "image/jpeg";
+    if (endsWith(path, ".svg")) return "image/svg+xml";
+    if (endsWith(path, ".ico")) return "image/x-icon";
     return "application/octet-stream";
 }
 

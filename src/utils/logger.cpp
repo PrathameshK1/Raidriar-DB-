@@ -47,7 +47,7 @@ std::string Logger::getLevelString(LogLevel level) const {
         case LogLevel::DEBUG: return "DEBUG";
         case LogLevel::INFO:  return "INFO ";
         case LogLevel::WARN:  return "WARN ";
-        case LogLevel::ERROR: return "ERROR";
+        case LogLevel::ERR:   return "ERROR";
         case LogLevel::FATAL: return "FATAL";
         default: return "UNKNOWN";
     }
@@ -59,7 +59,7 @@ std::string Logger::getLevelColor(LogLevel level) const {
         case LogLevel::DEBUG: return "\033[36m";  // Cyan
         case LogLevel::INFO:  return "\033[32m";  // Green
         case LogLevel::WARN:  return "\033[33m";  // Yellow
-        case LogLevel::ERROR: return "\033[31m";  // Red
+        case LogLevel::ERR:   return "\033[31m";  // Red
         case LogLevel::FATAL: return "\033[35m";  // Magenta
         default: return "";
     }
@@ -103,4 +103,3 @@ void Logger::writeLog(LogLevel level, const char* file, int line, const std::str
 }
 
 } // namespace raidriar
-
