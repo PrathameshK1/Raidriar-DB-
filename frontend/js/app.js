@@ -142,12 +142,13 @@ async function executeCommand(command) {
             updateLastConsoleEntry(result.error, 'error');
         } else {
             const type = result.type || 'string';
-            let value = result.value;
+            // Handle both 'result' and 'value' field names
+            let value = result.result !== undefined ? result.result : result.value;
             
             // Format arrays nicely
             if (type === 'array') {
-                value = formatArrayResponse(result.raw);
-            } else if (value === null) {
+                value = formatArrayResponse(result.raw || result.result);
+            } else if (value === null || value === undefined) {
                 value = '(nil)';
             }
             
@@ -248,8 +249,9 @@ async function checkConnection() {
         elements.connectionStatus.classList.remove('disconnected');
         elements.connectionStatus.querySelector('.stat-label').textContent = 'Connected';
         
-        elements.respPort.textContent = `:${stats.port}`;
-        elements.httpPort.textContent = `:${stats.http_port}`;
+        // Use default ports if not provided
+        if (elements.respPort) elements.respPort.textContent = `:${stats.port || 2000}`;
+        if (elements.httpPort) elements.httpPort.textContent = `:${stats.http_port || 8080}`;
         
     } catch (error) {
         state.connected = false;
@@ -284,8 +286,11 @@ async function refreshKeys() {
         const response = await fetch(`${API_BASE}/api/keys`);
         const data = await response.json();
         
-        if (data.keys && data.keys.length > 0) {
-            renderKeysList(data.keys);
+        // Handle both {keys: [...]} and direct array [...] formats
+        const keys = Array.isArray(data) ? data : (data.keys || []);
+        
+        if (keys.length > 0) {
+            renderKeysList(keys);
         } else {
             elements.keysList.innerHTML = `
                 <div class="empty-state">
@@ -352,7 +357,7 @@ async function selectKey(key, type) {
                 body: JSON.stringify({ command: `GET ${key}` }),
             });
             const result = await response.json();
-            elements.detailKeyValue.textContent = result.value || '(nil)';
+            elements.detailKeyValue.textContent = result.result || result.value || '(nil)';
         } else if (type === 'list') {
             const response = await fetch(`${API_BASE}/api/exec`, {
                 method: 'POST',
@@ -360,7 +365,7 @@ async function selectKey(key, type) {
                 body: JSON.stringify({ command: `LRANGE ${key} 0 -1` }),
             });
             const result = await response.json();
-            elements.detailKeyValue.textContent = formatArrayResponse(result.raw);
+            elements.detailKeyValue.textContent = formatArrayResponse(result.raw || result.result);
         }
     } catch (error) {
         elements.detailKeyValue.textContent = `Error: ${error.message}`;

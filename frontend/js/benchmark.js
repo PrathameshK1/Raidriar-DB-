@@ -139,15 +139,21 @@ function displayResults(result) {
     // Format ops/sec with thousands separator
     const opsFormatted = formatNumber(Math.round(result.ops_per_sec));
     
+    // Handle both flat (avg_latency_us) and nested (latency_us.avg) formats
+    const avgLatency = result.avg_latency_us || (result.latency_us && result.latency_us.avg) || 0;
+    const p50Latency = result.p50_latency_us || (result.latency_us && result.latency_us.p50) || 0;
+    const p95Latency = result.p95_latency_us || (result.latency_us && result.latency_us.p95) || 0;
+    const p99Latency = result.p99_latency_us || (result.latency_us && result.latency_us.p99) || 0;
+    
     if (benchElements.resultOps) benchElements.resultOps.textContent = opsFormatted;
-    if (benchElements.resultAvg) benchElements.resultAvg.textContent = formatLatency(result.latency_us.avg);
-    if (benchElements.resultP50) benchElements.resultP50.textContent = formatLatency(result.latency_us.p50);
-    if (benchElements.resultP95) benchElements.resultP95.textContent = formatLatency(result.latency_us.p95);
-    if (benchElements.resultP99) benchElements.resultP99.textContent = formatLatency(result.latency_us.p99);
+    if (benchElements.resultAvg) benchElements.resultAvg.textContent = formatLatency(avgLatency);
+    if (benchElements.resultP50) benchElements.resultP50.textContent = formatLatency(p50Latency);
+    if (benchElements.resultP95) benchElements.resultP95.textContent = formatLatency(p95Latency);
+    if (benchElements.resultP99) benchElements.resultP99.textContent = formatLatency(p99Latency);
     
     // Color code based on performance
     if (benchElements.resultOps) colorCodeResult(benchElements.resultOps, result.ops_per_sec, 100000, 50000);
-    if (benchElements.resultP99) colorCodeResult(benchElements.resultP99, -result.latency_us.p99, -100, -500);
+    if (benchElements.resultP99) colorCodeResult(benchElements.resultP99, -p99Latency, -100, -500);
 }
 
 /**
