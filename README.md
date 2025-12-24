@@ -11,7 +11,7 @@
   ╚═╝  ╚═╝╚═╝  ╚═╝╚═╝╚═════╝ ╚═╝  ╚═╝╚═╝╚═╝  ╚═╝╚═╝  ╚═╝
 ```
 
-**A production-ready, Redis-compatible in-memory key-value database built from scratch in C++17**
+**A Redis-compatible in-memory key-value database built from scratch in C++17**
 
 [![C++17](https://img.shields.io/badge/C++-17-blue.svg)](https://en.cppreference.com/w/cpp/17)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
