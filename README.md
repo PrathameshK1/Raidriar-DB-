@@ -29,7 +29,7 @@
 
 ## What is Raidriar?
 
-Raidriar is a **lightweight, Redis-compatible key-value store** that you can use as a drop-in replacement for Redis in development or learning environments. It implements the RESP protocol, which means you can connect using `redis-cli`, `redis-benchmark`, or any Redis client library.
+Raidriar is a **lightweight, Redis-compatible key-value store** that you can use as a drop-in replacement for Redis in development or learning environments. It implements the RESP protocol, which means you can connect using any Redis client library.
 
 **Why Raidriar?**
 
@@ -97,29 +97,31 @@ Once running, you'll see:
 
 ```
   ██████╗  █████╗ ██╗██████╗ ██████╗ ██╗ █████╗ ██████╗ 
-  ...
-  
+  ██╔══██╗██╔══██╗██║██╔══██╗██╔══██╗██║██╔══██╗██╔══██╗
+  ██████╔╝███████║██║██║  ██║██████╔╝██║███████║██████╔╝
+  ██╔══██╗██╔══██║██║██║  ██║██╔══██╗██║██╔══██║██╔══██╗
+  ██║  ██║██║  ██║██║██████╔╝██║  ██║██║██║  ██║██║  ██║
+  ╚═╝  ╚═╝╚═╝  ╚═╝╚═╝╚═════╝ ╚═╝  ╚═╝╚═╝╚═╝  ╚═╝╚═╝  ╚═╝
+
 [INFO] RESP server listening on port: 2000
 [INFO] HTTP API server listening on port: 8080
 [INFO] Raidriar is ready to accept connections.
 ```
 
-**Connect with redis-cli:**
+**Open the Web Dashboard:** [http://localhost:8080](http://localhost:8080)
 
-```bash
-$ redis-cli -p 2000
+Try some commands in the console:
 
-127.0.0.1:2000> PING
+```
+raidriar> PING
 PONG
 
-127.0.0.1:2000> SET hello "world"
+raidriar> SET hello "world"
 OK
 
-127.0.0.1:2000> GET hello
+raidriar> GET hello
 "world"
 ```
-
-**Or open the Web Dashboard:** [http://localhost:8080](http://localhost:8080)
 
 ---
 
@@ -279,12 +281,7 @@ Benchmarked on a standard desktop (Intel i7, 16GB RAM):
 
 **Run your own benchmark:**
 
-```bash
-# Using redis-benchmark
-redis-benchmark -p 2000 -t set,get -n 100000 -q
-
-# Or use the Web Dashboard → Benchmark tab
-```
+Use the **Web Dashboard → Benchmark tab** at [http://localhost:8080](http://localhost:8080)
 
 ---
 
